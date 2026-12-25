@@ -61,6 +61,8 @@ public class RedisJavaAutoConfiguration {
         config.setAofEnabled(properties.getAof().isEnabled());
         config.setAofPath(properties.getAof().getPath());
         config.setAofFsyncPolicy(properties.getAof().getFsync());
+        config.setAofRewritePercentage(properties.getAof().getRewritePercentage());
+        config.setAofRewriteMinSize(properties.getAof().getRewriteMinSize().toBytes());
         return new RedisJavaServer(config);
     }
 

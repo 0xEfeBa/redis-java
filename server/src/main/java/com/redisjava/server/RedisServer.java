@@ -96,6 +96,8 @@ public class RedisServer {
                 }
 
                 // Open AOF for appending new commands
+                AofManager.getInstance().setAutoRewrite(
+                        config.getAofRewritePercentage(), config.getAofRewriteMinSize());
                 AofManager.getInstance().open();
             }
 

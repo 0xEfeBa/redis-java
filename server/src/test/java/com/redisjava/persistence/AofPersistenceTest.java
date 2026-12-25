@@ -92,6 +92,7 @@ public class AofPersistenceTest {
         byte[] value = new byte[32 * 1024]; // 32 KB — birden fazla write zorunlu
 
         manager.appendSet(key, value);
+        manager.flush(); // commands are written at the end of the event-loop round
 
         byte[] written = partialChannel.getWrittenBytes();
         byte[] expected = buildExpectedSetCommand(key, value);

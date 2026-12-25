@@ -259,6 +259,11 @@ public class Db {
         return dict.liveKeys(System.currentTimeMillis());
     }
 
+    /** Visits every live key with its value and expiry, without touching LRU clocks. */
+    public void forEachLive(Dict.EntryVisitor visitor) throws java.io.IOException {
+        dict.forEachLive(System.currentTimeMillis(), visitor);
+    }
+
     /**
      * Renames a key, keeping its value and expiry.
      *

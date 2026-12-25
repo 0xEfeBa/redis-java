@@ -70,6 +70,24 @@ public class HyperLogLog {
         this.registers = registers.clone();
     }
 
+    /** @return A copy of the registers, for an AOF rewrite. */
+    public byte[] dump() {
+        return registers.clone();
+    }
+
+    /**
+     * Rebuilds a HyperLogLog written by {@link #dump()}.
+     *
+     * @return the HyperLogLog, or null if the bytes are not a valid dump.
+     */
+    public static HyperLogLog restore(byte[] data) {
+        if (data == null || data.length != M) return null;
+        for (byte b : data) {
+            if (b < 0 || b > 64) return null;
+        }
+        return new HyperLogLog(data);
+    }
+
     // ── API ────────────────────────────────────────────────────────────────
 
     /**

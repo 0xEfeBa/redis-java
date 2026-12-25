@@ -145,6 +145,7 @@ public class CommandRegistry {
         ListCommands.register(m);
         SetCommands.register(m);
         ZSetCommands.register(m);
+        PersistenceCommands.register(m);
         m.forEach(extra::put);
     }
 

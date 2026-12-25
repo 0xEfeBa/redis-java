@@ -135,6 +135,9 @@ public final class CommandArity {
         ARITY.put("zincrby", 4);
         ARITY.put("zrevrange", -4);
         ARITY.put("zrevrank", -3);
+        // persistence
+        ARITY.put("bgrewriteaof", 1);
+        ARITY.put("jredis.restore", 4);
     }
 
     /** The same arities, for lookups that allocate nothing. */

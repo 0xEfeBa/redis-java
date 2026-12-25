@@ -28,11 +28,13 @@ public class RedisJavaServer implements DisposableBean {
 
     /** The settings that decide whether two contexts can share a server. */
     private record Settings(int port, String bind, long maxMemory, String eviction,
-                            long idleTimeoutMs, boolean aof, String aofPath, String fsync) {
+                            long idleTimeoutMs, boolean aof, String aofPath, String fsync,
+                            int rewritePercentage, long rewriteMinSize) {
         static Settings of(ServerConfig c) {
             return new Settings(c.getPort(), c.getBindAddress(), c.getMaxMemory(),
                     String.valueOf(c.getEvictionPolicy()), c.getIdleTimeoutMs(), c.isAofEnabled(),
-                    c.getAofPath(), String.valueOf(c.getAofFsyncPolicy()));
+                    c.getAofPath(), String.valueOf(c.getAofFsyncPolicy()),
+                    c.getAofRewritePercentage(), c.getAofRewriteMinSize());
         }
     }
 

@@ -38,6 +38,8 @@ public class ServerConfig {
     private boolean aofEnabled;
     private String aofPath;
     private AofFsyncPolicy aofFsyncPolicy;
+    private int aofRewritePercentage = 100;
+    private long aofRewriteMinSize = 64L * 1024 * 1024;
 
     /**
      * Creates a new configuration with default values.
@@ -133,6 +135,30 @@ public class ServerConfig {
         this.aofFsyncPolicy = aofFsyncPolicy;
     }
 
+    /** @return growth (percent) since the last rewrite that triggers an automatic AOF rewrite; 0 = never. */
+    public int getAofRewritePercentage() {
+        return aofRewritePercentage;
+    }
+
+    /**
+     * @param aofRewritePercentage Redis's auto-aof-rewrite-percentage; 0 turns automatic rewrites off.
+     */
+    public void setAofRewritePercentage(int aofRewritePercentage) {
+        this.aofRewritePercentage = aofRewritePercentage;
+    }
+
+    /** @return smallest AOF size in bytes that is rewritten automatically. */
+    public long getAofRewriteMinSize() {
+        return aofRewriteMinSize;
+    }
+
+    /**
+     * @param aofRewriteMinSize Redis's auto-aof-rewrite-min-size, in bytes.
+     */
+    public void setAofRewriteMinSize(long aofRewriteMinSize) {
+        this.aofRewriteMinSize = aofRewriteMinSize;
+    }
+
     /**
      * Parses command line arguments.
      *
@@ -167,6 +193,12 @@ public class ServerConfig {
                     break;
                 case "--appendfsync":
                     this.aofFsyncPolicy = AofFsyncPolicy.parse(args[++i]);
+                    break;
+                case "--auto-aof-rewrite-percentage":
+                    this.aofRewritePercentage = Integer.parseInt(args[++i]);
+                    break;
+                case "--auto-aof-rewrite-min-size":
+                    this.aofRewriteMinSize = parseMemorySize(args[++i]);
                     break;
             }
         }

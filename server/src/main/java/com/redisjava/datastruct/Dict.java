@@ -476,6 +476,28 @@ public class Dict {
         }
     }
 
+    /** Receives one live entry from {@link #forEachLive}. */
+    public interface EntryVisitor {
+        void visit(byte[] key, RedisObject value, long expireAtMs) throws java.io.IOException;
+    }
+
+    /**
+     * Visits every entry that has not expired, without touching its LRU clock
+     * (used by the AOF rewrite, which must not make every key look recent).
+     */
+    public void forEachLive(long nowMs, EntryVisitor visitor) throws java.io.IOException {
+        visitLive(ht0, nowMs, visitor);
+        if (isRehashing()) visitLive(ht1, nowMs, visitor);
+    }
+
+    private void visitLive(DictEntry[] table, long nowMs, EntryVisitor visitor) throws java.io.IOException {
+        for (DictEntry e : table) {
+            for (; e != null; e = e.next) {
+                if (!isExpired(e, nowMs)) visitor.visit(e.key.getBytes(), e.value, e.expireAtMs);
+            }
+        }
+    }
+
     /**
      * Moves a value and its expiry from one key to another, replacing any value
      * the destination held.

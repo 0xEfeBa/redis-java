@@ -101,6 +101,35 @@ public class BloomFilter {
         this.k    = hashCount;
     }
 
+    /**
+     * Serializes the filter (bit count, hash count, insert count, bits) so an
+     * AOF rewrite can store it.
+     */
+    public byte[] dump() {
+        java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(16 + bits.length * 8);
+        out.putInt(m).putInt(k).putLong(insertCount);
+        for (long word : bits) out.putLong(word);
+        return out.array();
+    }
+
+    /**
+     * Rebuilds a filter written by {@link #dump()}.
+     *
+     * @return the filter, or null if the bytes are not a valid dump.
+     */
+    public static BloomFilter restore(byte[] data) {
+        if (data == null || data.length < 16) return null;
+        java.nio.ByteBuffer in = java.nio.ByteBuffer.wrap(data);
+        int m = in.getInt();
+        int k = in.getInt();
+        long count = in.getLong();
+        if (m <= 0 || k <= 0 || count < 0 || data.length != 16 + ((m + 63) / 64) * 8) return null;
+        BloomFilter bf = new BloomFilter(m, k, true);
+        for (int i = 0; i < bf.bits.length; i++) bf.bits[i] = in.getLong();
+        bf.insertCount = count;
+        return bf;
+    }
+
     // ── API ────────────────────────────────────────────────────────────────
 
     /**

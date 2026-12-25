@@ -3,76 +3,76 @@ package com.redisjava.persistence;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+
+import com.redisjava.datastruct.Db;
 import com.redisjava.protocol.RespToken;
 
 /**
- * Append-Only File (AOF) persistence manager.
- * <p>
- * Logs all write commands to disk in RESP format.
- * On startup, replays the AOF to restore state.
- * </p>
- * <p>
- * Commands are collected in a buffer on the event loop thread and written to
- * the file by {@link #beforeSleep()} at the end of every event loop iteration,
- * before any reply is sent. {@link AofFsyncPolicy} decides when the file is
- * forced to disk.
- * </p>
+ * Append-only file, written the way Redis writes it.
+ * <ul>
+ *   <li>Commands are collected in memory while the event loop runs them and
+ *       written in {@link #beforeSleep()}, before any reply is sent.</li>
+ *   <li>If a write or fsync fails, the unwritten bytes are kept and retried, and
+ *       {@link #getWriteError()} reports the error: write commands are then
+ *       refused with {@code -MISCONF} until the disk works again.</li>
+ *   <li>The file is rewritten (compacted) on request ({@code BGREWRITEAOF}) and
+ *       automatically when it has grown by {@code auto-aof-rewrite-percentage}
+ *       since the last rewrite and is at least {@code auto-aof-rewrite-min-size}.</li>
+ * </ul>
  */
 public class AofManager {
 
     private static final System.Logger LOG = System.getLogger(AofManager.class.getName());
 
-    private static final int BUFFER_SIZE = 16 * 1024; // 16KB buffer
-
-    /** Interval of the background fsync in {@link AofFsyncPolicy#EVERYSEC} mode. */
     private static final long FSYNC_INTERVAL_MS = 1000;
+    private static final int INITIAL_BUFFER = 16 * 1024;
+    /** Retry a failed write at most this often, like Redis (once a second). */
+    private static final long RETRY_INTERVAL_MS = 1000;
 
     private static AofManager instance;
 
     private final Path aofPath;
     private final AofFsyncPolicy fsyncPolicy;
-    private final ByteBuffer buffer;
-    private FileChannel channel;
+    private volatile FileChannel channel;
     private boolean enabled;
 
-    /** Set when bytes reached the file since the last fsync. */
+    /** Commands not yet written to the file. */
+    private byte[] pending = new byte[INITIAL_BUFFER];
+    private int pendingLength;
+
     private volatile boolean dirty;
     private Thread fsyncThread;
 
-    /**
-     * Initializes the AOF manager with the default {@link AofFsyncPolicy#EVERYSEC} policy.
-     *
-     * @param aofPath Path to the AOF file.
-     */
+    /** Last write or fsync error, null while the AOF is healthy. */
+    private volatile String writeError;
+    private long lastRetryMs;
+    /** Set when a write failed under appendfsync always: replies of this round must not go out. */
+    private boolean fatalThisRound;
+
+    private int rewritePercentage = 100;
+    private long rewriteMinSize = 64L * 1024 * 1024;
+    /** File size right after the last rewrite (or at startup). */
+    private long baseSize;
+    private long currentSize;
+    private boolean rewriteRequested;
+
     public static void init(Path aofPath) {
         init(aofPath, AofFsyncPolicy.EVERYSEC);
     }
 
-    /**
-     * Initializes the AOF manager.
-     *
-     * @param aofPath     Path to the AOF file.
-     * @param fsyncPolicy When to force the file to disk.
-     */
     public static void init(Path aofPath, AofFsyncPolicy fsyncPolicy) {
         instance = new AofManager(aofPath, fsyncPolicy);
     }
 
-    /**
-     * Gets the singleton instance.
-     *
-     * @return The AOF manager, or null if not initialized.
-     */
     public static AofManager getInstance() {
         return instance;
     }
 
-    /**
-     * Closes the current AOF (if any) and clears the singleton, so a later
-     * server can start without AOF or with a different file.
-     */
     public static void reset() {
         AofManager current = instance;
         instance = null;
@@ -84,21 +84,28 @@ public class AofManager {
     private AofManager(Path aofPath, AofFsyncPolicy fsyncPolicy) {
         this.aofPath = aofPath;
         this.fsyncPolicy = fsyncPolicy;
-        this.buffer = ByteBuffer.allocateDirect(BUFFER_SIZE);
         this.enabled = false;
     }
 
     /**
-     * Opens the AOF file for writing.
+     * Sets the automatic rewrite thresholds.
      *
-     * @throws IOException If the file cannot be opened.
+     * @param percentage growth since the last rewrite that triggers one; 0 turns it off.
+     * @param minSize    no automatic rewrite below this file size.
      */
+    public void setAutoRewrite(int percentage, long minSize) {
+        this.rewritePercentage = Math.max(0, percentage);
+        this.rewriteMinSize = Math.max(0, minSize);
+    }
+
     public void open() throws IOException {
         this.channel = FileChannel.open(aofPath,
                 StandardOpenOption.CREATE,
                 StandardOpenOption.WRITE,
                 StandardOpenOption.APPEND);
         this.enabled = true;
+        this.currentSize = channel.size();
+        this.baseSize = currentSize;
 
         if (fsyncPolicy == AofFsyncPolicy.EVERYSEC) {
             fsyncThread = new Thread(this::fsyncLoop, "aof-fsync");
@@ -107,19 +114,91 @@ public class AofManager {
         }
     }
 
+    // ── Event loop hooks ─────────────────────────────────────────────────
+
     /**
-     * Writes buffered commands to the file; with {@link AofFsyncPolicy#ALWAYS}
-     * also forces them to disk. Called by the event loop before it waits for
-     * I/O, so a command is in the file before its reply is sent.
+     * Writes the commands of this event-loop round. Called before replies are
+     * sent, so a client never gets a reply for a write that is not in the file.
      */
     public void beforeSleep() {
         if (!enabled)
             return;
 
-        flush();
-        if (fsyncPolicy == AofFsyncPolicy.ALWAYS && dirty) {
+        long now = System.currentTimeMillis();
+        boolean retrying = writeError != null;
+        if (retrying && now - lastRetryMs < RETRY_INTERVAL_MS && fsyncPolicy != AofFsyncPolicy.ALWAYS) {
+            return; // keep the data, try again later
+        }
+        lastRetryMs = now;
+
+        boolean written = writePending();
+        if (written && fsyncPolicy == AofFsyncPolicy.ALWAYS && dirty) {
             dirty = false;
-            force();
+            written = force();
+        } else if (written && retrying && pendingLength == 0) {
+            // A failed fsync is only cleared by a successful one
+            written = force();
+        }
+        if (!written && fsyncPolicy == AofFsyncPolicy.ALWAYS) {
+            fatalThisRound = true;
+        }
+        if (written && writeError != null) {
+            LOG.log(System.Logger.Level.WARNING, "AOF write error is solved, accepting writes again");
+            writeError = null;
+        }
+
+        if (writeError == null && (rewriteRequested || autoRewriteDue())) {
+            rewriteRequested = false;
+            rewrite();
+        }
+    }
+
+    /**
+     * Reports, once, that writing failed under {@code appendfsync always}. The
+     * caller must not send the replies of this round's write commands, as Redis
+     * (which exits in this case) never does.
+     */
+    public boolean takeFatalWriteError() {
+        boolean fatal = fatalThisRound;
+        fatalThisRound = false;
+        return fatal;
+    }
+
+    /** @return the last write or fsync error, or null if the AOF is healthy. */
+    public String getWriteError() {
+        return writeError;
+    }
+
+    private boolean autoRewriteDue() {
+        if (rewritePercentage <= 0 || currentSize < rewriteMinSize) return false;
+        long base = Math.max(baseSize, 1);
+        return (currentSize - base) * 100 / base >= rewritePercentage;
+    }
+
+    // ── Writing ──────────────────────────────────────────────────────────
+
+    /** @return true if everything pending reached the file. */
+    private boolean writePending() {
+        if (pendingLength == 0) return true;
+        ByteBuffer data = ByteBuffer.wrap(pending, 0, pendingLength);
+        try {
+            while (data.hasRemaining()) {
+                int n = channel.write(data);
+                currentSize += n;
+                dirty = true;
+            }
+            pendingLength = 0;
+            if (pending.length > 4 * 1024 * 1024) {
+                pending = new byte[INITIAL_BUFFER]; // do not keep a huge buffer forever
+            }
+            return true;
+        } catch (IOException e) {
+            // Drop only what was written; the rest stays for the next attempt
+            int done = data.position();
+            System.arraycopy(pending, done, pending, 0, pendingLength - done);
+            pendingLength -= done;
+            fail("write", e);
+            return false;
         }
     }
 
@@ -138,17 +217,30 @@ public class AofManager {
         }
     }
 
-    private void force() {
+    /** @return true if the fsync succeeded (or there was nothing to sync). */
+    private boolean force() {
         FileChannel ch = channel;
         if (ch == null || !ch.isOpen())
-            return;
+            return true;
         try {
             ch.force(false);
+            return true;
         } catch (java.nio.channels.ClosedChannelException e) {
-            // Closed concurrently during shutdown; close() syncs on its own
+            return true; // closed concurrently (shutdown or rewrite), synced elsewhere
         } catch (IOException e) {
-            LOG.log(System.Logger.Level.ERROR, "AOF fsync error: " + e.getMessage(), e);
+            dirty = true;
+            fail("fsync", e);
+            return false;
         }
+    }
+
+    private void fail(String what, IOException e) {
+        String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+        if (writeError == null) {
+            LOG.log(System.Logger.Level.ERROR, "AOF " + what + " error, refusing writes until it is solved: "
+                    + message, e);
+        }
+        writeError = message;
     }
 
     private void stopFsyncThread() {
@@ -164,17 +256,6 @@ public class AofManager {
         }
     }
 
-    /**
-     * Appends a SET command to the AOF.
-     *
-     * @param key   The key bytes.
-     * @param value The value bytes.
-     */
-    /**
-     * Appends a generic command to the AOF.
-     *
-     * @param args The command arguments as RespTokens.
-     */
     public void append(RespToken[] args) {
         if (!enabled)
             return;
@@ -193,162 +274,62 @@ public class AofManager {
         appendCommand(parts);
     }
 
-    /**
-     * Appends a command given as raw arguments, e.g. {@code appendCommand(DEL, key)}.
-     * Used for effects that are not the client's own command (evictions,
-     * time-dependent commands rewritten to absolute times).
-     *
-     * @param args Command name followed by its arguments.
-     */
     public void appendCommand(byte[]... args) {
         if (!enabled)
             return;
 
-        appendArrayHeader(args.length);
-        for (byte[] arg : args) {
-            appendBulkString(arg);
+        int size = 16;
+        for (byte[] a : args) size += a.length + 16;
+        ensureCapacity(size);
+        put('*');
+        putNumber(args.length);
+        for (byte[] a : args) {
+            put('$');
+            putNumber(a.length);
+            System.arraycopy(a, 0, pending, pendingLength, a.length);
+            pendingLength += a.length;
+            put('\r');
+            put('\n');
         }
-        flushIfNeeded();
     }
 
-    /**
-     * Appends a SET command to the AOF.
-     * 
-     * @deprecated Use append(RespToken[] args) instead.
-     */
     public void appendSet(byte[] key, byte[] value) {
-        if (!enabled)
-            return;
-
-        // *3\r\n$3\r\nSET\r\n$keylen\r\nkey\r\n$valuelen\r\nvalue\r\n
-        appendArrayHeader(3);
-        appendBulkString("SET".getBytes());
-        appendBulkString(key);
-        appendBulkString(value);
-        flushIfNeeded();
+        appendCommand("SET".getBytes(StandardCharsets.US_ASCII), key, value);
     }
 
-    /**
-     * Appends a DEL command to the AOF.
-     * 
-     * @deprecated Use append(RespToken[] args) instead.
-     */
     public void appendDel(byte[] key) {
+        appendCommand("DEL".getBytes(StandardCharsets.US_ASCII), key);
+    }
+
+    private void ensureCapacity(int extra) {
+        long needed = (long) pendingLength + extra;
+        if (needed <= pending.length) return;
+        if (needed > Integer.MAX_VALUE - 8) throw new IllegalStateException("AOF buffer too large");
+        int size = pending.length;
+        while (size < needed) size = (int) Math.min(Integer.MAX_VALUE - 8L, size * 2L);
+        pending = java.util.Arrays.copyOf(pending, size);
+    }
+
+    private void put(char c) {
+        pending[pendingLength++] = (byte) c;
+    }
+
+    /** Writes a number followed by CRLF. */
+    private void putNumber(int num) {
+        byte[] digits = Integer.toString(num).getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(digits, 0, pending, pendingLength, digits.length);
+        pendingLength += digits.length;
+        put('\r');
+        put('\n');
+    }
+
+    /** Writes pending commands to the file now. */
+    public void flush() {
         if (!enabled)
             return;
-
-        // *2\r\n$3\r\nDEL\r\n$keylen\r\nkey\r\n
-        appendArrayHeader(2);
-        appendBulkString("DEL".getBytes());
-        appendBulkString(key);
-        flushIfNeeded();
+        writePending();
     }
 
-    /**
-     * Writes RESP array header to buffer.
-     */
-    private void appendArrayHeader(int count) {
-        ensureCapacity(16); // Max: *999999\r\n
-        buffer.put((byte) '*');
-        putNumber(count);
-        buffer.put((byte) '\r');
-        buffer.put((byte) '\n');
-    }
-
-    /**
-     * Writes RESP bulk string to buffer.
-     */
-    private void appendBulkString(byte[] data) {
-        // Header: $length\r\n (max ~12 bytes)
-        int headerSize = 1 + numDigits(data.length) + 2;
-        ensureCapacity(headerSize);
-        buffer.put((byte) '$');
-        putNumber(data.length);
-        buffer.put((byte) '\r');
-        buffer.put((byte) '\n');
-
-        // Data + trailing CRLF
-        if (data.length + 2 <= buffer.remaining()) {
-            // Fits in buffer
-            buffer.put(data);
-            buffer.put((byte) '\r');
-            buffer.put((byte) '\n');
-        } else {
-            // Too large for buffer - flush and write directly
-            flush();
-            try {
-                writeFully(ByteBuffer.wrap(data));
-                writeFully(ByteBuffer.wrap(new byte[] { '\r', '\n' }));
-            } catch (IOException e) {
-                LOG.log(System.Logger.Level.ERROR, "AOF write error: " + e.getMessage(), e);
-            }
-        }
-    }
-
-    /**
-     * Ensures buffer has at least 'needed' bytes of capacity.
-     */
-    private void ensureCapacity(int needed) {
-        if (buffer.remaining() < needed) {
-            flush();
-        }
-    }
-
-    private void writeFully(ByteBuffer data) throws IOException {
-        while (data.hasRemaining()) {
-            channel.write(data);
-        }
-        dirty = true;
-    }
-
-    /**
-     * Returns number of digits in a number.
-     */
-    private int numDigits(int num) {
-        if (num == 0)
-            return 1;
-        return (int) Math.log10(num) + 1;
-    }
-
-    /**
-     * Writes integer to buffer as ASCII.
-     */
-    private void putNumber(int num) {
-        byte[] bytes = String.valueOf(num).getBytes();
-        buffer.put(bytes);
-    }
-
-    /**
-     * Flushes buffer to file if it's getting full.
-     */
-    private void flushIfNeeded() {
-        if (buffer.position() > BUFFER_SIZE - 1024) {
-            flush();
-        }
-    }
-
-    /**
-     * Writes all buffered commands to the file (OS page cache, no fsync).
-     */
-    public void flush() {
-        if (!enabled || buffer.position() == 0)
-            return;
-
-        try {
-            buffer.flip();
-            while (buffer.hasRemaining()) {
-                channel.write(buffer);
-            }
-            buffer.clear();
-            dirty = true;
-        } catch (IOException e) {
-            LOG.log(System.Logger.Level.ERROR, "AOF flush error: " + e.getMessage(), e);
-        }
-    }
-
-    /**
-     * Syncs data to disk (fsync).
-     */
     public void sync() {
         if (!enabled)
             return;
@@ -357,19 +338,83 @@ public class AofManager {
         try {
             channel.force(true);
         } catch (IOException e) {
-            LOG.log(System.Logger.Level.ERROR, "AOF sync error: " + e.getMessage(), e);
+            fail("sync", e);
         }
     }
 
+    // ── Rewrite ──────────────────────────────────────────────────────────
+
+    /** Asks for a rewrite at the end of the current event-loop round. */
+    public void requestRewrite() {
+        rewriteRequested = true;
+    }
+
     /**
-     * Closes the AOF file.
+     * Rewrites the file now: the whole dataset as the shortest list of
+     * commands, written to a temporary file, synced, and moved over the AOF.
+     * Commands not yet written are already part of the dataset, so they are
+     * dropped. Blocks the event loop while it runs.
+     *
+     * @return true if the file was rewritten.
      */
+    public boolean rewrite() {
+        if (!enabled)
+            return false;
+        Path tmp = aofPath.resolveSibling(aofPath.getFileName() + ".rewrite.tmp");
+        long started = System.nanoTime();
+        long before = currentSize + pendingLength;
+        try {
+            long size = AofRewriter.write(Db.getInstance(), tmp);
+            FileChannel old = channel;
+            Files.move(tmp, aofPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            syncDirectory();
+            channel = FileChannel.open(aofPath, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+            try {
+                old.close();
+            } catch (IOException ignored) {
+                // the old file is already replaced
+            }
+            pendingLength = 0;
+            dirty = false;
+            currentSize = size;
+            baseSize = size;
+            writeError = null;
+            LOG.log(System.Logger.Level.INFO, String.format("AOF rewritten: %,d -> %,d bytes in %d ms",
+                    before, size, (System.nanoTime() - started) / 1_000_000));
+            return true;
+        } catch (IOException e) {
+            LOG.log(System.Logger.Level.ERROR, "AOF rewrite failed, keeping the old file: " + e.getMessage(), e);
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+                // nothing more to do
+            }
+            return false;
+        }
+    }
+
+    /** Makes the rename durable; not every platform can open a directory. */
+    private void syncDirectory() {
+        Path dir = aofPath.toAbsolutePath().getParent();
+        if (dir == null) return;
+        try (FileChannel d = FileChannel.open(dir, StandardOpenOption.READ)) {
+            d.force(true);
+        } catch (IOException | UnsupportedOperationException ignored) {
+            // best effort
+        }
+    }
+
+    /** @return current size of the file in bytes. */
+    public long getCurrentSize() {
+        return currentSize;
+    }
+
     public void close() {
         stopFsyncThread();
         if (channel == null)
             return;
 
-        flush();
+        writePending();
         try {
             channel.close();
         } catch (IOException e) {
@@ -378,16 +423,10 @@ public class AofManager {
         enabled = false;
     }
 
-    /**
-     * @return true if AOF is enabled and open.
-     */
     public boolean isEnabled() {
         return enabled;
     }
 
-    /**
-     * @return The AOF file path.
-     */
     public Path getPath() {
         return aofPath;
     }

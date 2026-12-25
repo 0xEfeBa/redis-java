@@ -82,6 +82,28 @@ public class RedisJavaProperties {
         public void setFsync(AofFsyncPolicy fsync) {
             this.fsync = fsync;
         }
+
+        /** Rewrite (compact) the file when it has grown by this percentage since the last rewrite; 0 = never. */
+        private int rewritePercentage = 100;
+
+        /** No automatic rewrite while the file is smaller than this. */
+        private DataSize rewriteMinSize = DataSize.ofMegabytes(64);
+
+        public int getRewritePercentage() {
+            return rewritePercentage;
+        }
+
+        public void setRewritePercentage(int rewritePercentage) {
+            this.rewritePercentage = rewritePercentage;
+        }
+
+        public DataSize getRewriteMinSize() {
+            return rewriteMinSize;
+        }
+
+        public void setRewriteMinSize(DataSize rewriteMinSize) {
+            this.rewriteMinSize = rewriteMinSize;
+        }
     }
 
     public boolean isEnabled() {

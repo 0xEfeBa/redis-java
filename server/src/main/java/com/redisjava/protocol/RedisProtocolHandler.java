@@ -96,6 +96,9 @@ public class RedisProtocolHandler implements ProtocolHandler {
         }
     }
 
+    /** Connections that ran a write command in this event-loop round. */
+    private final java.util.List<Connection> writersThisRound = new java.util.ArrayList<>();
+
     /**
      * Processes a parsed command by dispatching to the command registry.
      *
@@ -137,6 +140,14 @@ public class RedisProtocolHandler implements ProtocolHandler {
 
         ServerStats.getInstance().commandExecuted();
 
+        // Like Redis: while the AOF cannot be written, writes are refused so that
+        // no client is told "OK" for data that would be lost
+        AofManager aofState = AofManager.getInstance();
+        if (cmd.isWrite() && aofState != null && aofState.isEnabled() && aofState.getWriteError() != null) {
+            connection.writeError("MISCONF Errors writing to the AOF file: " + aofState.getWriteError());
+            return;
+        }
+
         // Like Redis: commands that may grow memory are checked (and keys evicted)
         // before they run, so no command is ever cut off half way
         if (cmd.denyOom()) {
@@ -149,10 +160,13 @@ public class RedisProtocolHandler implements ProtocolHandler {
 
         cmd.execute(connection, args);
 
-        if (cmd.isWrite() && !cmd.propagatesItself()) {
+        if (cmd.isWrite()) {
             AofManager aof = AofManager.getInstance();
             if (aof != null && aof.isEnabled()) {
-                aof.append(args);
+                if (!cmd.propagatesItself()) {
+                    aof.append(args);
+                }
+                writersThisRound.add(connection);
             }
         }
     }
@@ -176,7 +190,18 @@ public class RedisProtocolHandler implements ProtocolHandler {
         AofManager aof = AofManager.getInstance();
         if (aof != null) {
             aof.beforeSleep();
+            if (aof.takeFatalWriteError()) {
+                // appendfsync always and the write failed: Redis exits here. We drop the
+                // clients whose writes are not on disk instead, so none of them reads "OK".
+                for (Connection c : writersThisRound) {
+                    if (!c.isClosed()) {
+                        onDisconnect(c);
+                        c.close();
+                    }
+                }
+            }
         }
+        writersThisRound.clear();
     }
 
     @Override

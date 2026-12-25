@@ -2,7 +2,7 @@
 A high-performance, zero-dependency, Redis-compatible in-memory database built from scratch in Java.
 
 ![license](https://img.shields.io/badge/license-MIT-blue.svg)
-![tests](https://img.shields.io/badge/tests-319/319-green.svg)
+![tests](https://img.shields.io/badge/tests-443%20passing-green.svg)
 ![java](https://img.shields.io/badge/java-17-orange.svg)
 
 ## 🚀 Overview
@@ -13,7 +13,7 @@ Redis-Java is a custom-built, Redis-compatible server. It is designed to mirror 
 - **Off-Heap Management:** Uses `sun.misc.Unsafe` to bypass JVM Garbage Collection, ensuring stable latency for high-throughput operations.
 - **Custom Data Structures:** Implements SkipList (for Sorted Sets), Bloom Filter, HyperLogLog, and Slab Allocation.
 - **RESP Protocol:** Fully compatible with standard Redis clients (redis-cli, Jedis, Lettuce).
-- **Persistence:** Asynchronous AOF (Append Only File) support for data durability.
+- **Persistence:** AOF (Append Only File) written before replies are sent, compacted automatically or with `BGREWRITEAOF`; writes are refused (`MISCONF`) while the disk cannot be written.
 - **Specialized Commands:** Includes custom commands like `TICKET.BUY` for high-concurrency ticket reservation scenarios.
 
 ## 📋 Supported Commands
@@ -28,6 +28,7 @@ Redis-Java is a custom-built, Redis-compatible server. It is designed to mirror 
 | Sorted sets | `ZADD` `ZINCRBY` `ZREM` `ZSCORE` `ZRANK` `ZREVRANK` `ZCARD` `ZCOUNT` `ZRANGE` `ZREVRANGE` `ZRANGEBYSCORE` `ZREMRANGEBYSCORE` |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PUBLISH` |
 | Probabilistic | `PFADD` `PFCOUNT` `PFMERGE` `BF.ADD` `BF.EXISTS` `BF.RESERVE` |
+| Persistence | `BGREWRITEAOF` |
 
 Not supported: RESP3, multiple databases (`SELECT` other than 0), transactions (`MULTI`/`EXEC`), Lua scripts, blocking commands (`BLPOP` …), streams.
 
@@ -82,7 +83,7 @@ The server follows a single-threaded event loop architecture (**AeEventLoop**) p
                                                      v
 +-----------------------+      +-------------------------------------------+
 |    AOF PERSISTENCE    | <--- |      ProtocolHandler (RespParser)         |
-| (AofManager/AofQueue) |      +---------------------+---------------------+
+| (AofManager/Rewriter) |      +---------------------+---------------------+
 +-----------------------+                            |
                                                      v
 +-----------------------+      +-------------------------------------------+
@@ -103,7 +104,9 @@ The server follows a single-threaded event loop architecture (**AeEventLoop**) p
 - **ProtocolHandler:** Uses a state machine to reconstruct RESP frames from fragmented TCP packets.
 - **CommandRegistry:** Fast-path dispatching based on the first byte of the command.
 - **Memory Manager:** Manages off-heap memory via `sun.misc.Unsafe`, utilizing `SlabCache` for fixed-size allocations and `PageMap` for O(1) address lookup.
-- **Persistence:** Asynchronous `AofManager` using an MPSC queue to ensure disk I/O does not block the main event loop.
+- **Persistence:** `AofManager` collects the commands of each event-loop round and writes them before any reply goes out (`appendfsync always`, `everysec` or `no`, as in Redis).
+  - **Rewrite:** when the file has doubled since the last rewrite and is over 64 MB (or on `BGREWRITEAOF`), `AofRewriter` writes the dataset as the shortest list of commands to a temporary file and swaps it in. Unlike Redis, which forks, the rewrite blocks the event loop while it runs.
+  - **Write errors:** if a write or fsync fails, the unwritten data is kept and retried every second, and write commands get `-MISCONF` until the disk works again, as in Redis. With `appendfsync always`, clients whose writes did not reach the disk are disconnected instead of being told `OK`.
 - **Data Structures:** Custom `Dict` with incremental rehashing, `SkipList` for ordered sets, and `BloomFilter` / `HyperLogLog` for space-efficient probabilistic counting.
 
 ## 🛠 Getting Started
@@ -180,6 +183,8 @@ class SessionService {
 | `redis-java.aof.enabled` | `false` | keep data across restarts in an append-only file |
 | `redis-java.aof.path` | `data/appendonly.aof` | |
 | `redis-java.aof.fsync` | `everysec` | `always`, `everysec` or `no` |
+| `redis-java.aof.rewrite-percentage` | `100` | compact the file when it has grown this much since the last rewrite; `0` never |
+| `redis-java.aof.rewrite-min-size` | `64MB` | no automatic compaction below this size |
 
 One embedded server runs per JVM. Application contexts with the same
 `redis-java.*` settings (for example Spring's cached test contexts) share it.
