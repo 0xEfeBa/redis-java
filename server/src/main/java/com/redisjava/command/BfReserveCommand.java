@@ -18,6 +18,16 @@ import com.redisjava.protocol.RespToken;
 public class BfReserveCommand implements Command {
 
     @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean denyOom() {
+        return true;
+    }
+
+    @Override
     public void execute(Connection conn, RespToken[] args) {
         if (args.length != 4) {
             conn.write(Responses.ERR_WRONG_ARGS);
@@ -62,7 +72,7 @@ public class BfReserveCommand implements Command {
         }
 
         BloomFilter bf = new BloomFilter(capacity, errorRate);
-        db.set(key, RedisObject.bloom(bf));
+        db.set(key, RedisObject.bloom(bf, db.getMemoryManager()));
         conn.write(Responses.OK);
     }
 }

@@ -17,6 +17,20 @@ import com.redisjava.protocol.RespToken;
  */
 public class PfMergeCommand implements Command {
 
+    private static final byte[] WRONG_TYPE_HLL =
+            "-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n".getBytes();
+
+
+    @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean denyOom() {
+        return true;
+    }
+
     @Override
     public void execute(Connection conn, RespToken[] args) {
         if (args.length < 3) {
@@ -36,7 +50,7 @@ public class PfMergeCommand implements Command {
         } else if (destObj.isHll()) {
             merged = destObj.asHll().copy();
         } else {
-            conn.write(Responses.WRONG_TYPE_ERROR);
+            conn.write(WRONG_TYPE_HLL);
             return;
         }
 
@@ -45,13 +59,13 @@ public class PfMergeCommand implements Command {
             RedisObject src = db.getObject(args[i].getData());
             if (src == null) continue;
             if (!src.isHll()) {
-                conn.write(Responses.WRONG_TYPE_ERROR);
+                conn.write(WRONG_TYPE_HLL);
                 return;
             }
             merged.merge(src.asHll());
         }
 
-        db.set(destKey, RedisObject.hll(merged));
+        db.set(destKey, RedisObject.hll(merged, db.getMemoryManager()));
         conn.write(Responses.OK);
     }
 }

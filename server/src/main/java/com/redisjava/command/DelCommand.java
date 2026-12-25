@@ -2,7 +2,6 @@ package com.redisjava.command;
 
 import com.redisjava.datastruct.Db;
 import com.redisjava.network.Connection;
-import com.redisjava.persistence.AofManager;
 import com.redisjava.protocol.RespToken;
 
 /**
@@ -14,6 +13,11 @@ import com.redisjava.protocol.RespToken;
 public class DelCommand implements Command {
 
     @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
     public void execute(Connection connection, RespToken[] args) {
         // DEL key [key ...] (minimum 2 args: command + at least one key)
         if (args.length < 2) {
@@ -23,8 +27,6 @@ public class DelCommand implements Command {
 
         int deleted = 0;
         Db db = Db.getInstance();
-        AofManager aof = AofManager.getInstance();
-        boolean aofEnabled = aof != null && aof.isEnabled();
 
         for (int i = 1; i < args.length; i++) {
             byte[] key = args[i].getData();
@@ -33,10 +35,6 @@ public class DelCommand implements Command {
             }
         }
 
-        // Append to AOF if enabled and at least one key was deleted
-        if (deleted > 0 && aofEnabled) {
-            aof.append(args);
-        }
 
         // Return number of deleted keys as integer
         writeInteger(connection, deleted);

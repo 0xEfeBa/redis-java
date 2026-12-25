@@ -21,8 +21,15 @@ public class Connection {
     /** Buffer size: 16KB (power of 2 for optimal performance) */
     private static final int BUFFER_SIZE = 16 * 1024;
 
-    /** Maximum write queue size: 1MB (slow client protection) */
-    private static final int MAX_QUEUE_BYTES = 1024 * 1024;
+    /**
+     * Default limit for queued, unsent reply bytes. Like Redis (where normal clients
+     * have no output buffer limit) it never rejects a single reply: it is the largest
+     * value plus 1 MB of headroom for other replies in the same pipeline.
+     */
+    public static final long DEFAULT_OUTPUT_BUFFER_LIMIT = 513L * 1024 * 1024;
+
+    /** Limit for Pub/Sub subscribers, Redis's default hard limit (32 MB). */
+    public static final long PUBSUB_OUTPUT_BUFFER_LIMIT = 32L * 1024 * 1024;
 
     /** Default idle timeout in milliseconds: 60 seconds */
     public static final long DEFAULT_IDLE_TIMEOUT_MS = 60_000;
@@ -38,11 +45,22 @@ public class Connection {
      * When writeBuffer is full, data is queued here.
      */
     private final ArrayDeque<byte[]> writeQueue = new ArrayDeque<>();
-    private int queuedBytes = 0;
+    private long queuedBytes = 0;
+    /** Bytes of the queue's first array already copied into the write buffer. */
+    private int headOffset = 0;
+    /** Disconnect the client once more than this many reply bytes are waiting. */
+    private long outputBufferLimit = DEFAULT_OUTPUT_BUFFER_LIMIT;
 
     private long lastActivityTime;
     private boolean closed = false;
     private boolean closeRequested = false;
+    /** Close once the pending reply has been sent (QUIT). */
+    private boolean closeAfterReply = false;
+
+    private static final java.util.concurrent.atomic.AtomicLong NEXT_ID =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final long id = NEXT_ID.incrementAndGet();
+    private byte[] clientName;
 
     /**
      * Pipelining batch mode flag.
@@ -101,6 +119,23 @@ public class Connection {
      *
      * @param data The data to write.
      */
+    /**
+     * Sets how many unsent reply bytes may queue up before the client is
+     * disconnected (slow consumer protection).
+     *
+     * @param limit Limit in bytes.
+     */
+    public void setOutputBufferLimit(long limit) {
+        this.outputBufferLimit = limit;
+    }
+
+    /**
+     * @return The current output buffer limit in bytes.
+     */
+    public long getOutputBufferLimit() {
+        return outputBufferLimit;
+    }
+
     /**
      * Begins a pipeline batch.
      * <p>
@@ -179,7 +214,10 @@ public class Connection {
             int remaining = length - written;
             int bufferRemaining = writeBuffer.remaining();
 
-            if (bufferRemaining > 0) {
+            // Copy straight into the buffer only while nothing is queued; otherwise these
+            // bytes would overtake earlier writes still waiting in the queue (for example
+            // the "$<len>\r\n" header queued during a pipeline batch).
+            if (bufferRemaining > 0 && writeQueue.isEmpty()) {
                 int toCopy = Math.min(bufferRemaining, remaining);
                 for (int i = 0; i < toCopy; i++) {
                     writeBuffer.put(DirectBufferUtils.getByte(address + written + i));
@@ -197,7 +235,8 @@ public class Connection {
             written += chunk;
         }
 
-        if (writeBuffer.position() > 0 || !writeQueue.isEmpty()) {
+        if (!batchMode && selectionKey != null
+                && (writeBuffer.position() > 0 || !writeQueue.isEmpty())) {
             int ops = selectionKey.interestOps();
             if ((ops & SelectionKey.OP_WRITE) == 0) {
                 selectionKey.interestOps(ops | SelectionKey.OP_WRITE);
@@ -209,21 +248,23 @@ public class Connection {
      * Transfers data from write queue to write buffer.
      */
     private void flushQueueToBuffer() {
-        while (!writeQueue.isEmpty()) {
+        // Copy as much as fits, splitting a queued array if needed: an array larger
+        // than the whole buffer must still go out piece by piece
+        while (!writeQueue.isEmpty() && writeBuffer.hasRemaining()) {
             byte[] data = writeQueue.peekFirst();
-            if (writeBuffer.remaining() >= data.length) {
-                writeBuffer.put(data);
+            int n = Math.min(writeBuffer.remaining(), data.length - headOffset);
+            writeBuffer.put(data, headOffset, n);
+            headOffset += n;
+            queuedBytes -= n;
+            if (headOffset == data.length) {
                 writeQueue.pollFirst();
-                queuedBytes -= data.length;
-            } else {
-                // Buffer full, keep remaining in queue
-                break;
+                headOffset = 0;
             }
         }
     }
 
     private void enqueue(byte[] data) {
-        if (queuedBytes + data.length > MAX_QUEUE_BYTES) {
+        if (queuedBytes + data.length > outputBufferLimit) {
             closeRequested = true;
             return;
         }
@@ -271,6 +312,7 @@ public class Connection {
         }
         closed = true;
         writeQueue.clear();
+        headOffset = 0;
 
         try {
             selectionKey.cancel();
@@ -283,11 +325,14 @@ public class Connection {
     /**
      * Checks if this connection has been idle too long.
      *
+     * A timeout of 0 (or less) disables idle disconnection, like Redis's
+     * {@code timeout 0}.
+     *
      * @param now Current time in milliseconds.
      * @return true if idle timeout exceeded.
      */
     public boolean isIdleTimeout(long now) {
-        return (now - lastActivityTime) > idleTimeoutMs;
+        return idleTimeoutMs > 0 && (now - lastActivityTime) > idleTimeoutMs;
     }
 
     /**
@@ -316,6 +361,30 @@ public class Connection {
      */
     public boolean isClosed() {
         return closed;
+    }
+
+    /** @return The client id reported by CLIENT ID and HELLO. */
+    public long getId() {
+        return id;
+    }
+
+    /** @return The name set with CLIENT SETNAME, or null. */
+    public byte[] getClientName() {
+        return clientName;
+    }
+
+    public void setClientName(byte[] name) {
+        this.clientName = (name == null || name.length == 0) ? null : name;
+    }
+
+    /** Asks the event loop to close the connection after the reply is written. */
+    public void closeAfterReply() {
+        this.closeAfterReply = true;
+    }
+
+    /** @return true if the connection should close now that its output is sent. */
+    public boolean isCloseAfterReply() {
+        return closeAfterReply;
     }
 
     public boolean isCloseRequested() {

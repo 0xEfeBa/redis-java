@@ -18,7 +18,7 @@ public class GetCommand implements Command {
     @Override
     public void execute(Connection connection, RespToken[] args) {
         // GET key (minimum 2 args: command + key)
-        if (args.length < 2) {
+        if (args.length != 2) {
             connection.write(Responses.ERR_WRONG_ARGS);
             return;
         }

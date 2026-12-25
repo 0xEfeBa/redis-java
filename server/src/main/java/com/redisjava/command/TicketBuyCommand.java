@@ -1,5 +1,7 @@
 package com.redisjava.command;
 
+import com.redisjava.persistence.AofManager;
+
 import com.redisjava.datastruct.Db;
 import com.redisjava.datastruct.RedisObject;
 import com.redisjava.datastruct.SkipList;
@@ -24,9 +26,29 @@ import com.redisjava.protocol.RespToken;
  */
 public class TicketBuyCommand implements Command {
 
+    @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean denyOom() {
+        return true;
+    }
+
+    @Override
+    public boolean propagatesItself() {
+        return true;
+    }
+
     private static final String USER_TICKET_PREFIX = "usertickets:";
     private static final String RESERVATION_PREFIX = "reservation:";
     private static final long DEFAULT_RESERVATION_TTL_SEC = 300L;
+
+    private static final byte[] SET  = "SET".getBytes();
+    private static final byte[] DEL  = "DEL".getBytes();
+    private static final byte[] ZREM = "ZREM".getBytes();
+    private static final byte[] PXAT = "PXAT".getBytes();
 
     @Override
     public void execute(Connection conn, RespToken[] args) {
@@ -108,19 +130,23 @@ public class TicketBuyCommand implements Command {
             return;
         }
 
-        db.set(ticketsKey, String.valueOf(stock - 1).getBytes());
+        byte[] newStock = String.valueOf(stock - 1).getBytes();
+        db.set(ticketsKey, newStock);
+        propagate(SET, ticketsKey, newStock);
 
         // 3) Remove user from waiting room
         waiting.zrem(userId);
+        propagate(ZREM, waitingKey, userId);
         if (waiting.zcard() == 0) {
             db.del(waitingKey);
+            propagate(DEL, waitingKey);
         }
 
         // 4) Create reservation key with TTL
         byte[] reservationKey = (RESERVATION_PREFIX + new String(userId)).getBytes();
-        db.set(reservationKey, "1".getBytes());
         long expireAtMs = System.currentTimeMillis() + (ttlSec * 1000L);
-        db.expireAt(reservationKey, expireAtMs);
+        db.set(reservationKey, "1".getBytes(), expireAtMs);
+        propagate(SET, reservationKey, "1".getBytes(), PXAT, Long.toString(expireAtMs).getBytes());
 
         conn.write(Responses.OK);
     }
@@ -182,13 +208,29 @@ public class TicketBuyCommand implements Command {
                 return;
             }
 
-            db.set(userKey.getBytes(), String.valueOf(bought + quantity).getBytes());
+            byte[] newBought = String.valueOf(bought + quantity).getBytes();
+            db.set(userKey.getBytes(), newBought);
+            propagate(SET, userKey.getBytes(), newBought);
         }
 
         // 3. Stogu azalt, kalan stogu don
         long newStock = stock - quantity;
-        db.set(stockKey, String.valueOf(newStock).getBytes());
+        byte[] newStockBytes = String.valueOf(newStock).getBytes();
+        db.set(stockKey, newStockBytes);
+        propagate(SET, stockKey, newStockBytes);
         conn.writeInteger(newStock);
+    }
+
+    /**
+     * Logs one effect of this command to the AOF. TICKET.BUY itself is not
+     * logged: its reservation TTL depends on the current time, so replaying it
+     * would give the reservation a fresh timeout.
+     */
+    private static void propagate(byte[]... command) {
+        AofManager aof = AofManager.getInstance();
+        if (aof != null && aof.isEnabled()) {
+            aof.appendCommand(command);
+        }
     }
 
     private static boolean isLong(String value) {

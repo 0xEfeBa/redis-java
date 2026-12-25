@@ -16,6 +16,7 @@ import static com.redisjava.util.MemoryConstants.*;
  */
 public class Chunk {
 
+    private final long rawAddress;
     private final long baseAddress;
     private final long dataStartAddress;
     private final int slotSize;
@@ -25,11 +26,16 @@ public class Chunk {
     private final int bitmapLength;
     private int freeCount;
     private int searchWordIndex = 0;
+    /** Bit w is set when bitmap[w] has no free slot, so full words are skipped 64 at a time. */
+    private final long[] fullWords;
 
     // Package-private for visibility from SlabCache, but accessed via
     // getters/setters now
     private Chunk prev;
     private Chunk next;
+
+    /** The SlabCache list this chunk is currently linked into, or null. */
+    Object listOwner;
 
     private int chunkId = -1;
 
@@ -53,8 +59,23 @@ public class Chunk {
         // BITS_PER_LONG for 64, DIV_64_SHIFT for division optimization
         this.bitmapLength = (maxSlots + (BITS_PER_LONG - 1)) >> DIV_64_SHIFT;
         this.bitmap = new long[bitmapLength];
+        this.fullWords = new long[(bitmapLength + 63) >> 6];
+        // Slots past maxSlots do not exist: mark them used so they are never handed out
+        int tail = maxSlots & MOD_64_MASK;
+        if (tail != 0) {
+            bitmap[bitmapLength - 1] = ALL_ONES << tail;
+        }
+        // Summary bits past the last bitmap word count as full
+        int summaryTail = bitmapLength & 63;
+        if (summaryTail != 0) {
+            fullWords[fullWords.length - 1] = ALL_ONES << summaryTail;
+        }
 
-        this.baseAddress = DirectBufferUtils.allocate(CHUNK_SIZE);
+        // Align the chunk to CHUNK_SIZE so it covers exactly one PageMap page and no
+        // two chunks share a page. The unused head and tail of the reservation are
+        // never touched, so the OS does not back them with physical memory.
+        this.rawAddress = DirectBufferUtils.allocate(2L * CHUNK_SIZE);
+        this.baseAddress = (rawAddress + CHUNK_SIZE - 1) & -(long) CHUNK_SIZE;
         this.dataStartAddress = baseAddress + CHUNK_HEADER_SIZE;
 
         DirectBufferUtils.putLong(baseAddress, UNALLOCATED);
@@ -81,31 +102,35 @@ public class Chunk {
         }
 
         int wordIndex = searchWordIndex;
-        int startWord = wordIndex;
+        if (bitmap[wordIndex] == ALL_ONES) {
+            wordIndex = findNonFullWord(wordIndex);
+        }
 
-        do {
-            long word = bitmap[wordIndex];
+        long word = bitmap[wordIndex];
+        int bitIndex = Long.numberOfTrailingZeros(~word);
+        int slotIndex = (wordIndex << DIV_64_SHIFT) + bitIndex;
+        word |= 1L << bitIndex;
+        bitmap[wordIndex] = word;
+        if (word == ALL_ONES) {
+            fullWords[wordIndex >> 6] |= 1L << (wordIndex & 63);
+        }
+        freeCount--;
+        searchWordIndex = wordIndex;
+        return dataStartAddress + ((long) slotIndex * slotSize);
+    }
 
-            if (word != ALL_ONES) {
-                int bitIndex = Long.numberOfTrailingZeros(~word);
-                // wordIndex * 64 -> wordIndex << 6
-                int slotIndex = (wordIndex << DIV_64_SHIFT) + bitIndex;
-
-                if (slotIndex < maxSlots) {
-
-                    bitmap[wordIndex] = word | (1L << bitIndex);
-                    freeCount--;
-
-                    searchWordIndex = wordIndex;
-
-                    return dataStartAddress + ((long) slotIndex * slotSize);
-                }
+    /** Finds a bitmap word with a free slot, starting at {@code from} and wrapping. */
+    private int findNonFullWord(int from) {
+        int n = fullWords.length;
+        int start = from >> 6;
+        for (int k = 0; k <= n; k++) {
+            int i = (start + k) % n;
+            long summary = fullWords[i];
+            if (summary != ALL_ONES) {
+                return (i << 6) + Long.numberOfTrailingZeros(~summary);
             }
-
-            wordIndex = (wordIndex + 1) % bitmapLength;
-        } while (wordIndex != startWord);
-
-        return -1;
+        }
+        throw new IllegalStateException("freeCount says free slots exist, bitmap has none");
     }
 
     /**
@@ -140,6 +165,9 @@ public class Chunk {
                     "Double-free detected at address: " + address + " (slot: " + slotIndex + ")");
         }
 
+        if (word == ALL_ONES) {
+            fullWords[wordIndex >> 6] &= ~(1L << (wordIndex & 63));
+        }
         bitmap[wordIndex] = word & ~mask;
         freeCount++;
 
@@ -165,7 +193,7 @@ public class Chunk {
     }
 
     public void destroy() {
-        DirectBufferUtils.free(baseAddress);
+        DirectBufferUtils.free(rawAddress);
     }
 
     public long getBaseAddress() {

@@ -19,6 +19,7 @@ public class CommandRegistry {
     private static final byte[] GET = "GET".getBytes();
     private static final byte[] DEL = "DEL".getBytes();
     private static final byte[] HSET = "HSET".getBytes();
+    private static final byte[] HMSET = "HMSET".getBytes();
     private static final byte[] HGET = "HGET".getBytes();
     private static final byte[] HDEL = "HDEL".getBytes();
     private static final byte[] HEXISTS = "HEXISTS".getBytes();
@@ -34,6 +35,9 @@ public class CommandRegistry {
     private static final byte[] EXPIRE = "EXPIRE".getBytes();
     private static final byte[] TTL = "TTL".getBytes();
     private static final byte[] PERSIST = "PERSIST".getBytes();
+    private static final byte[] PEXPIREAT = "PEXPIREAT".getBytes();
+    private static final byte[] PEXPIRE = "PEXPIRE".getBytes();
+    private static final byte[] PTTL = "PTTL".getBytes();
     // LIST commands
     private static final byte[] LPUSH  = "LPUSH".getBytes();
     private static final byte[] RPUSH  = "RPUSH".getBytes();
@@ -78,6 +82,7 @@ public class CommandRegistry {
     private final Command decrCommand = new DecrCommand();
     private final Command decrByCommand = new DecrByCommand();
     private final Command hsetCommand = new HSetCommand();
+    private final Command hmsetCommand = new HMSetCommand();
     private final Command hgetCommand = new HGetCommand();
     private final Command hdelCommand = new HDelCommand();
     private final Command hexistsCommand = new HExistsCommand();
@@ -89,7 +94,10 @@ public class CommandRegistry {
     private final Command flushAllCommand = new FlushAllCommand();
     private final Command expireCommand = new ExpireCommand();
     private final Command ttlCommand = new TtlCommand();
+    private final Command pexpireCommand = new ExpireCommand(true);
+    private final Command pttlCommand = new TtlCommand(true);
     private final Command persistCommand = new PersistCommand();
+    private final Command pexpireAtCommand = new PExpireAtCommand();
     // LIST commands
     private final Command lpushCommand  = new LPushCommand();
     private final Command rpushCommand  = new RPushCommand();
@@ -125,8 +133,19 @@ public class CommandRegistry {
     /**
      * Creates a new command registry.
      */
+    /** Commands looked up by name when the fast switch has no match. */
+    private final NameTable<Command> extra = new NameTable<>();
+
     public CommandRegistry() {
-        // Commands initialized above
+        java.util.Map<String, Command> m = new java.util.HashMap<>();
+        StringCommands.register(m);
+        KeyCommands.register(m, delCommand, flushAllCommand);
+        ConnectionCommands.register(m);
+        HashCommands.register(m);
+        ListCommands.register(m);
+        SetCommands.register(m);
+        ZSetCommands.register(m);
+        m.forEach(extra::put);
     }
 
     /**
@@ -152,6 +171,15 @@ public class CommandRegistry {
                 }
                 if (matches(cmdName, offset, length, PERSIST)) {
                     return persistCommand;
+                }
+                if (matches(cmdName, offset, length, PEXPIRE)) {
+                    return pexpireCommand;
+                }
+                if (matches(cmdName, offset, length, PTTL)) {
+                    return pttlCommand;
+                }
+                if (matches(cmdName, offset, length, PEXPIREAT)) {
+                    return pexpireAtCommand;
                 }
                 if (matches(cmdName, offset, length, PUBLISH)) {
                     return publishCommand;
@@ -237,6 +265,9 @@ public class CommandRegistry {
                 // Check all H* commands
                 if (matches(cmdName, offset, length, HSET)) {
                     return hsetCommand;
+                }
+                if (matches(cmdName, offset, length, HMSET)) {
+                    return hmsetCommand;
                 }
                 if (matches(cmdName, offset, length, HGET)) {
                     return hgetCommand;
@@ -333,7 +364,7 @@ public class CommandRegistry {
                 break;
         }
 
-        return null;
+        return extra.get(cmdName, offset, length);
     }
 
     /**

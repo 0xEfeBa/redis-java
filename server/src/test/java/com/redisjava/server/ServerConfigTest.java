@@ -84,4 +84,37 @@ public class ServerConfigTest {
         cfg.parseArgs(new String[]{"--port", "6380"});
         assertEquals(6380, cfg.getPort());
     }
+
+    // ── Gömülü kullanım ayarları ─────────────────────────────────────────
+    @Test
+    public void testEmbeddingDefaults() {
+        ServerConfig cfg = new ServerConfig();
+        assertEquals("0.0.0.0", cfg.getBindAddress());
+        assertTrue(cfg.isAofEnabled());
+        assertEquals("appendonly.aof", cfg.getAofPath());
+    }
+
+    @Test
+    public void testParseBindAndAofArgs() {
+        ServerConfig cfg = new ServerConfig();
+        cfg.parseArgs(new String[]{"--bind", "127.0.0.1", "--appendonly", "no", "--appendfilename", "/tmp/x.aof"});
+        assertEquals("127.0.0.1", cfg.getBindAddress());
+        assertFalse(cfg.isAofEnabled());
+        assertEquals("/tmp/x.aof", cfg.getAofPath());
+    }
+
+    @Test
+    public void testParseAppendOnly_yes() {
+        ServerConfig cfg = new ServerConfig();
+        cfg.setAofEnabled(false);
+        cfg.parseArgs(new String[]{"--appendonly", "yes"});
+        assertTrue(cfg.isAofEnabled());
+    }
+
+    @Test
+    public void testParseAppendOnly_invalid() {
+        ServerConfig cfg = new ServerConfig();
+        assertThrows(IllegalArgumentException.class,
+                () -> cfg.parseArgs(new String[]{"--appendonly", "maybe"}));
+    }
 }

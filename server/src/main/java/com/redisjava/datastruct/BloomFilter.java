@@ -42,6 +42,11 @@ public class BloomFilter {
     /** Bit array stored as long[] (each long = 64 bits). */
     private final long[] bits;
 
+    /** @return Approximate on-heap size in bytes. */
+    public long sizeInBytes() {
+        return (long) bits.length * Long.BYTES + 64;
+    }
+
     /** Total number of bits. */
     private final int m;
 

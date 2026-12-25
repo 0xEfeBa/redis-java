@@ -54,6 +54,11 @@ public class HyperLogLog {
     /** Registers stored as byte[] — sufficient for 64-bit hashes (max ρ = 64). */
     private final byte[] registers;
 
+    /** @return Approximate on-heap size in bytes. */
+    public long sizeInBytes() {
+        return registers.length + 64L;
+    }
+
     // ── Construction ──────────────────────────────────────────────────────
 
     public HyperLogLog() {

@@ -39,9 +39,7 @@ public class ZScoreCommand implements Command {
         if (Double.isNaN(score)) {
             conn.writeNullBulkString();
         } else {
-            String scoreStr = (score == Math.floor(score) && !Double.isInfinite(score))
-                    ? String.valueOf((long) score)
-                    : String.valueOf(score);
+            String scoreStr = ZScores.format(score);
             conn.writeBulkString(scoreStr.getBytes());
         }
     }

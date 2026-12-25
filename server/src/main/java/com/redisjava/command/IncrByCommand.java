@@ -6,6 +6,16 @@ import com.redisjava.protocol.RespToken;
 public class IncrByCommand implements Command {
 
     @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean denyOom() {
+        return true;
+    }
+
+    @Override
     public void execute(Connection conn, RespToken[] args) {
         // INCRBY key increment
         if (args.length != 3) {
@@ -13,15 +23,12 @@ public class IncrByCommand implements Command {
             return;
         }
 
-        long increment;
-        try {
-            byte[] incrBytes = args[2].getBulkString();
-            String s = new String(incrBytes);
-            increment = Long.parseLong(s);
-        } catch (NumberFormatException e) {
+        Long parsed = IncrCommand.parseStrictLong(args[2].getBulkString());
+        if (parsed == null) {
             conn.writeError("ERR value is not an integer or out of range");
             return;
         }
+        long increment = parsed;
 
         IncrCommand.executeIncrBy(conn, args, increment);
     }

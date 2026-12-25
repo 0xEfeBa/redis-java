@@ -25,6 +25,9 @@ public class SubscribeCommand implements Command {
         }
 
         PubSubRegistry registry = PubSubRegistry.getInstance();
+        // Subscribers get Redis's tighter pubsub output limit so a slow reader
+        // cannot make the server queue messages without bound
+        conn.setOutputBufferLimit(Connection.PUBSUB_OUTPUT_BUFFER_LIMIT);
         for (int i = 1; i < args.length; i++) {
             byte[] channel = args[i].getData();
             int count = registry.subscribe(conn, channel);

@@ -16,6 +16,11 @@ import com.redisjava.protocol.RespToken;
 public class ZRemCommand implements Command {
 
     @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
     public void execute(Connection conn, RespToken[] args) {
         if (args.length < 3) {
             conn.write(Responses.ERR_WRONG_ARGS);

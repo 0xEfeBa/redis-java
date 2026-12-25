@@ -25,13 +25,14 @@ public class ZCountCommand implements Command {
         }
 
         byte[] key = args[1].getData();
-        double min = parseScore(new String(args[2].getData()));
-        double max = parseScore(new String(args[3].getData()));
-
-        if (Double.isNaN(min) || Double.isNaN(max)) {
-            conn.writeError("ERR min or max is not a float");
+        Double minBound = ZScores.parseBound(args[2].getData(), true);
+        Double maxBound = ZScores.parseBound(args[3].getData(), false);
+        if (minBound == null || maxBound == null) {
+            conn.write(ZScores.ERR_MIN_MAX);
             return;
         }
+        double min = minBound;
+        double max = maxBound;
 
         Db db = Db.getInstance();
         RedisObject obj = db.getObject(key);
@@ -49,13 +50,4 @@ public class ZCountCommand implements Command {
         conn.writeInteger(count);
     }
 
-    private static double parseScore(String s) {
-        switch (s.toLowerCase()) {
-            case "-inf": return Double.NEGATIVE_INFINITY;
-            case "+inf": return Double.POSITIVE_INFINITY;
-            default:
-                try { return Double.parseDouble(s); }
-                catch (NumberFormatException e) { return Double.NaN; }
-        }
-    }
 }

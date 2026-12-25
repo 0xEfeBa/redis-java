@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 public class ZRangeByScoreCommand implements Command {
 
     private static final byte[] OPT_LIMIT = "LIMIT".getBytes();
+    private static final byte[] OPT_WITHSCORES = "WITHSCORES".getBytes();
 
     @Override
     public void execute(Connection conn, RespToken[] args) {
@@ -36,29 +37,42 @@ public class ZRangeByScoreCommand implements Command {
         }
 
         byte[] key = args[1].getData();
-        double min = parseScore(new String(args[2].getData()));
-        double max = parseScore(new String(args[3].getData()));
-
-        if (Double.isNaN(min) || Double.isNaN(max)) {
-            conn.writeError("ERR min or max is not a float");
+        Double minBound = ZScores.parseBound(args[2].getData(), true);
+        Double maxBound = ZScores.parseBound(args[3].getData(), false);
+        if (minBound == null || maxBound == null) {
+            conn.write(ZScores.ERR_MIN_MAX);
             return;
         }
+        double min = minBound;
+        double max = maxBound;
 
-        // LIMIT offset count
+        // [WITHSCORES] [LIMIT offset count], in any order
         long offset = 0;
         long count  = -1; // -1 = hepsi
+        boolean withScores = false;
 
-        if (args.length >= 7) {
-            byte[] limitOpt = args[4].getData();
-            if (SafeEncoder.equalsIgnoreCase(limitOpt, 0, limitOpt.length, OPT_LIMIT)) {
-                try {
-                    offset = Long.parseLong(new String(args[5].getData()));
-                    count  = Long.parseLong(new String(args[6].getData()));
-                } catch (NumberFormatException e) {
+        for (int i = 4; i < args.length; i++) {
+            byte[] opt = args[i].getData();
+            if (SafeEncoder.equalsIgnoreCase(opt, 0, opt.length, OPT_WITHSCORES)) {
+                withScores = true;
+            } else if (SafeEncoder.equalsIgnoreCase(opt, 0, opt.length, OPT_LIMIT) && i + 2 < args.length) {
+                Long o = IncrCommand.parseStrictLong(args[i + 1].getData());
+                Long c = IncrCommand.parseStrictLong(args[i + 2].getData());
+                if (o == null || c == null) {
                     conn.write(Responses.ERR_NOT_INTEGER);
                     return;
                 }
+                offset = o;
+                count = c < 0 ? -1 : c;
+                i += 2;
+            } else {
+                conn.write(Responses.ERR_SYNTAX);
+                return;
             }
+        }
+        if (offset < 0) {
+            conn.write(Responses.EMPTY_ARRAY);
+            return;
         }
 
         Db db = Db.getInstance();
@@ -75,23 +89,13 @@ public class ZRangeByScoreCommand implements Command {
 
         SkipList.ZEntry[] entries = obj.asZset().zrangeByScore(min, max, offset, count);
 
-        // *N\r\n
-        conn.write(("*" + entries.length + "\r\n").getBytes(StandardCharsets.UTF_8));
+        conn.writeArrayStart(withScores ? entries.length * 2 : entries.length);
         for (SkipList.ZEntry e : entries) {
-            conn.write(("$" + e.member.length + "\r\n").getBytes(StandardCharsets.UTF_8));
-            conn.write(e.member);
-            conn.write("\r\n".getBytes(StandardCharsets.UTF_8));
+            conn.writeBulkString(e.member);
+            if (withScores) {
+                conn.writeBulkString(ZScores.format(e.score).getBytes(StandardCharsets.UTF_8));
+            }
         }
     }
 
-    /** "-inf", "+inf" veya sayısal string → double */
-    private static double parseScore(String s) {
-        switch (s.toLowerCase()) {
-            case "-inf": return Double.NEGATIVE_INFINITY;
-            case "+inf": return Double.POSITIVE_INFINITY;
-            default:
-                try { return Double.parseDouble(s); }
-                catch (NumberFormatException e) { return Double.NaN; }
-        }
-    }
 }

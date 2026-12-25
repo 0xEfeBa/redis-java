@@ -3,10 +3,14 @@ package com.redisjava.command;
 import com.redisjava.datastruct.*;
 import com.redisjava.memory.MemoryManager;
 import com.redisjava.network.Connection;
-import com.redisjava.persistence.AofManager;
 import com.redisjava.protocol.RespToken;
 
 public class HDelCommand implements Command {
+
+    @Override
+    public boolean isWrite() {
+        return true;
+    }
 
     @Override
     public void execute(Connection conn, RespToken[] args) {
@@ -16,15 +20,15 @@ public class HDelCommand implements Command {
         }
 
         Db db = Db.getInstance();
-        MemoryManager memoryManager = db.getMemoryManager();
-        AofManager aofManager = AofManager.getInstance();
+        byte[] key = args[1].getBulkString();
+        RedisObject obj = db.getObject(key);
 
-        byte[] keyBytes = args[1].getBulkString();
-        RString key = RString.fromBytes(keyBytes, memoryManager);
-        RedisObject obj = db.get(key);
-
-        if (obj == null || !obj.isHash()) {
+        if (obj == null) {
             conn.writeInteger(0);
+            return;
+        }
+        if (!obj.isHash()) {
+            conn.write(Responses.WRONG_TYPE_ERROR);
             return;
         }
 
@@ -38,10 +42,9 @@ public class HDelCommand implements Command {
             }
         }
 
-        if (deleted > 0 && aofManager != null && aofManager.isEnabled()) {
-            aofManager.append(args);
+        if (hash.size() == 0) {
+            db.del(key); // Redis removes empty collections
         }
-
         conn.writeInteger(deleted);
     }
 }

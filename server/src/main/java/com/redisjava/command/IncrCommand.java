@@ -3,12 +3,20 @@ package com.redisjava.command;
 import com.redisjava.datastruct.Db;
 import com.redisjava.datastruct.RString;
 import com.redisjava.datastruct.RedisObject;
-import com.redisjava.memory.MemoryManager;
 import com.redisjava.network.Connection;
-import com.redisjava.persistence.AofManager;
 import com.redisjava.protocol.RespToken;
 
 public class IncrCommand implements Command {
+
+    @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean denyOom() {
+        return true;
+    }
 
     @Override
     public void execute(Connection conn, RespToken[] args) {
@@ -21,49 +29,57 @@ public class IncrCommand implements Command {
         executeIncrBy(conn, args, 1);
     }
 
-    // Shared logic can be moved to a helper or base class, but static helper here
-    // is fine for now
+    /**
+     * Parses a 64-bit integer the way Redis does (string2ll): no sign "+", no
+     * leading zeros, no spaces, no overflow.
+     *
+     * @return the value, or null if the bytes are not such an integer.
+     */
+    public static Long parseStrictLong(byte[] bytes) {
+        if (bytes == null || bytes.length == 0 || bytes.length > 20) return null;
+        int start = bytes[0] == '-' ? 1 : 0;
+        if (start == bytes.length) return null;
+        if (bytes[start] == '0' && (bytes.length - start > 1 || start == 1)) return null; // "007", "-0"
+        for (int i = start; i < bytes.length; i++) {
+            if (bytes[i] < '0' || bytes[i] > '9') return null;
+        }
+        try {
+            return Long.parseLong(new String(bytes, java.nio.charset.StandardCharsets.US_ASCII));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Shared INCR/INCRBY/DECR/DECRBY logic. Keeps the key's TTL, like Redis.
+     */
     public static void executeIncrBy(Connection conn, RespToken[] args, long increment) {
         Db db = Db.getInstance();
-        MemoryManager memoryManager = db.getMemoryManager();
-        AofManager aofManager = AofManager.getInstance();
-
-        byte[] keyBytes = args[1].getBulkString();
-        RString key = RString.fromBytes(keyBytes, memoryManager);
-        RedisObject obj = db.get(key);
+        byte[] key = args[1].getBulkString();
+        RedisObject obj = db.getObject(key);
 
         long value = 0;
-
         if (obj != null) {
             if (!obj.isString()) {
-                conn.writeError("WRONGTYPE Operation against a key holding the wrong kind of value");
+                conn.write(Responses.WRONG_TYPE_ERROR);
                 return;
             }
-            RString strVal = (RString) obj.getValue();
-            try {
-                // Parse integer from string bytes
-                // RString stores bytes, need to convert to String then parseLong?
-                // Or parse bytes directly. For simplicity now: String.
-                String s = new String(strVal.getBytes()); // Optimized parsing later
-                value = Long.parseLong(s);
-            } catch (NumberFormatException e) {
-                conn.writeError("ERR value is not an integer or out of range");
+            Long current = parseStrictLong(((RString) obj.getValue()).getBytes());
+            if (current == null) {
+                conn.write(Responses.ERR_NOT_INTEGER);
                 return;
             }
+            value = current;
         }
 
-        value += increment;
-
-        // Update DB
-        String newValueStr = String.valueOf(value);
-        RString newRStr = RString.fromBytes(newValueStr.getBytes(), memoryManager);
-        db.set(key, RedisObject.string(newRStr));
-
-        // AOF
-        if (aofManager != null && aofManager.isEnabled()) {
-            aofManager.append(args);
+        try {
+            value = Math.addExact(value, increment);
+        } catch (ArithmeticException e) {
+            conn.writeError("ERR increment or decrement would overflow");
+            return;
         }
 
+        db.set(key, String.valueOf(value).getBytes(), db.expireAtMs(key));
         conn.writeInteger(value);
     }
 }

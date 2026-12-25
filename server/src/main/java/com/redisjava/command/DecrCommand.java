@@ -6,6 +6,16 @@ import com.redisjava.protocol.RespToken;
 public class DecrCommand implements Command {
 
     @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean denyOom() {
+        return true;
+    }
+
+    @Override
     public void execute(Connection conn, RespToken[] args) {
         // DECR key
         if (args.length != 2) {

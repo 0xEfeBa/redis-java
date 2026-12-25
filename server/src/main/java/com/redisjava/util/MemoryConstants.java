@@ -62,4 +62,11 @@ public class MemoryConstants {
      * though primarily this determines the granularity of the PageMap.
      */
     public static final int PAGE_SHIFT = PAGE_MAP_L1_BITS + PAGE_MAP_L2_BITS; // 24
+
+    static {
+        // Chunks are aligned to CHUNK_SIZE and must map to exactly one PageMap page
+        if (CHUNK_SIZE != 1 << PAGE_SHIFT) {
+            throw new AssertionError("CHUNK_SIZE must equal 1 << PAGE_SHIFT");
+        }
+    }
 }

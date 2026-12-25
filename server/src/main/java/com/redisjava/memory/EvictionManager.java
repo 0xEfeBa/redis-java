@@ -1,6 +1,7 @@
 package com.redisjava.memory;
 
 import com.redisjava.datastruct.Db;
+import com.redisjava.persistence.AofManager;
 import com.redisjava.stats.ServerStats;
 
 /**
@@ -30,8 +31,8 @@ public class EvictionManager {
     /** Expire samples per ensureMemory() call. */
     private static final int EXPIRE_SAMPLES = 32;
 
-    /** Eviction is triggered when usage exceeds this fraction of max memory. */
-    private static final float EVICTION_THRESHOLD = 0.95f;
+
+    private static final byte[] DEL = "DEL".getBytes();
 
     private static EvictionManager instance;
 
@@ -55,6 +56,13 @@ public class EvictionManager {
      */
     public static EvictionManager getInstance() {
         return instance;
+    }
+
+    /**
+     * Clears the singleton (called when the server stops).
+     */
+    public static void reset() {
+        instance = null;
     }
 
     // ── Construction ────────────────────────────────────────────────────
@@ -83,6 +91,7 @@ public class EvictionManager {
 
         Db db = Db.getInstanceSafe();
         if (db == null) return true;
+        if (db.isLoading()) return true; // like Redis, maxmemory is ignored while loading the AOF
 
         long nowMs = System.currentTimeMillis();
 
@@ -98,11 +107,17 @@ public class EvictionManager {
             return false;
         }
 
+        boolean volatileOnly = policy == EvictionPolicy.VOLATILE_LRU;
+        AofManager aof = AofManager.getInstance();
         int evicted = 0;
         for (int attempt = 0; attempt < MAX_EVICTION_ATTEMPTS; attempt++) {
-            boolean didEvict = db.evictOneLru(LRU_SAMPLES, nowMs);
-            if (!didEvict) break;
+            byte[] key = db.evictOneLru(LRU_SAMPLES, nowMs, volatileOnly);
+            if (key == null) break;
             evicted++;
+            // Like Redis, record the eviction so the key does not come back on restart
+            if (aof != null && aof.isEnabled()) {
+                aof.appendCommand(DEL, key);
+            }
             if (!isOverThreshold()) break;
         }
 
@@ -125,13 +140,12 @@ public class EvictionManager {
     // ── Private helpers ──────────────────────────────────────────────────
 
     /**
-     * Returns true when used memory exceeds the eviction threshold.
+     * Returns true when used memory is above {@code maxmemory} (as in Redis).
      */
     private boolean isOverThreshold() {
         if (memoryManager == null) return false;
         long maxMemory = memoryManager.getMaxMemory();
         if (maxMemory <= 0) return false;
-        long used = memoryManager.getUsedMemory();
-        return used >= (long) (maxMemory * EVICTION_THRESHOLD);
+        return memoryManager.getUsedMemory() > maxMemory;
     }
 }

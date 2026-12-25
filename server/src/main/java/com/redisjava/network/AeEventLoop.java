@@ -8,6 +8,8 @@ import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Non-blocking event loop for handling network I/O.
@@ -33,7 +35,11 @@ public class AeEventLoop {
     private final int port;
     private final long idleTimeoutMs;
 
+    private static final System.Logger LOG = System.getLogger(AeEventLoop.class.getName());
+
     private volatile boolean running = false;
+    private volatile boolean stopRequested = false;
+    private final CountDownLatch terminated = new CountDownLatch(1);
     private long lastIdleCheckTime = 0;
 
     /**
@@ -56,16 +62,41 @@ public class AeEventLoop {
      * @throws IOException If the server socket cannot be opened.
      */
     public AeEventLoop(int port, ProtocolHandler handler, long idleTimeoutMs) throws IOException {
+        this(new InetSocketAddress(port), handler, idleTimeoutMs);
+    }
+
+    /**
+     * Creates a new event loop bound to a specific address.
+     *
+     * @param bindAddress   Address and port to listen on. Port 0 picks a free port.
+     * @param handler       The protocol handler for processing incoming data.
+     * @param idleTimeoutMs Idle timeout for connections in milliseconds (0 = never).
+     * @throws IOException If the server socket cannot be opened.
+     */
+    public AeEventLoop(InetSocketAddress bindAddress, ProtocolHandler handler, long idleTimeoutMs)
+            throws IOException {
         this.handler = handler;
         this.idleTimeoutMs = idleTimeoutMs;
         this.selector = Selector.open();
-        this.serverChannel = ServerSocketChannel.open();
+        try {
+            this.serverChannel = ServerSocketChannel.open();
+        } catch (IOException e) {
+            selector.close();
+            throw e;
+        }
 
-        // Configure server channel
-        serverChannel.configureBlocking(false);
-        serverChannel.setOption(StandardSocketOptions.SO_REUSEADDR, true);
-        serverChannel.bind(new InetSocketAddress(port));
-        serverChannel.register(selector, SelectionKey.OP_ACCEPT);
+        try {
+            // Configure server channel
+            serverChannel.configureBlocking(false);
+            serverChannel.setOption(StandardSocketOptions.SO_REUSEADDR, true);
+            serverChannel.bind(bindAddress);
+            serverChannel.register(selector, SelectionKey.OP_ACCEPT);
+        } catch (IOException e) {
+            // Do not leak the selector or a half-bound socket
+            serverChannel.close();
+            selector.close();
+            throw e;
+        }
 
         // Get actual port (important if port was 0)
         this.port = serverChannel.socket().getLocalPort();
@@ -75,18 +106,26 @@ public class AeEventLoop {
      * Starts the event loop. Blocks until {@link #stop()} is called.
      */
     public void run() {
+        if (terminated.getCount() == 0) {
+            throw new IllegalStateException("Event loop has already terminated");
+        }
         running = true;
 
-        while (running) {
-            try {
-                processEvents();
-            } catch (IOException e) {
-                // Log but continue - one bad event shouldn't kill the server
-                System.err.println("Error in event loop: " + e.getMessage());
+        try {
+            // Loop on stopRequested (not running) so a stop() racing with startup is never lost
+            while (!stopRequested) {
+                try {
+                    processEvents();
+                } catch (IOException e) {
+                    // Log but continue - one bad event shouldn't kill the server
+                    LOG.log(System.Logger.Level.WARNING, "Error in event loop: " + e.getMessage());
+                }
             }
+        } finally {
+            running = false;
+            cleanup();
+            terminated.countDown();
         }
-
-        cleanup();
     }
 
     /**
@@ -134,6 +173,10 @@ public class AeEventLoop {
             checkIdleConnections(now);
             lastIdleCheckTime = now;
         }
+
+        // Replies are sent in a later iteration (OP_WRITE), so work done here,
+        // such as writing the AOF, happens before clients see their replies.
+        handler.beforeSleep();
     }
 
     /**
@@ -206,7 +249,9 @@ public class AeEventLoop {
         }
 
         try {
-            connection.flush();
+            if (connection.flush() && connection.isCloseAfterReply()) {
+                closeConnection(connection);
+            }
         } catch (IOException e) {
             closeConnection(connection);
         }
@@ -238,8 +283,33 @@ public class AeEventLoop {
      * Signals the event loop to stop.
      */
     public void stop() {
+        stopRequested = true;
         running = false;
         selector.wakeup(); // Interrupt select() if blocked
+    }
+
+    /**
+     * Waits for {@link #run()} to return after {@link #stop()}.
+     *
+     * @param timeoutMs Maximum time to wait.
+     * @return true if the loop has finished and its sockets are closed.
+     * @throws InterruptedException If the waiting thread is interrupted.
+     */
+    public boolean awaitTermination(long timeoutMs) throws InterruptedException {
+        return terminated.await(timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Closes the sockets of a loop whose {@link #run()} was never called.
+     * Has no effect if the loop has already run.
+     */
+    public void closeUnstarted() {
+        if (terminated.getCount() == 0) {
+            return;
+        }
+        stopRequested = true;
+        cleanup();
+        terminated.countDown();
     }
 
     /**

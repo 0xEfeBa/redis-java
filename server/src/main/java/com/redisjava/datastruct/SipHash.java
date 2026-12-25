@@ -1,97 +1,77 @@
 package com.redisjava.datastruct;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
+
 /**
- * SipHash-2-4 implementation for hash table keys.
+ * SipHash keyed hash functions, used for hash-table buckets so that crafted
+ * keys cannot force collisions (hash flooding).
+ * <p>
+ * {@link #hash12} is SipHash-1-2, the variant Redis uses for its dict; it is
+ * about twice as fast as {@link #hash24} (SipHash-2-4). Both read eight bytes
+ * at a time and allocate nothing.
+ * </p>
  */
 public final class SipHash {
 
-    private static final int C_ROUNDS = 2;
-    private static final int D_ROUNDS = 4;
+    private static final VarHandle LONG_LE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
 
     private SipHash() {
     }
 
+    /** SipHash-2-4. */
     public static long hash24(byte[] data, long k0, long k1) {
-        long[] v = new long[4];
-        v[0] = 0x736f6d6570736575L ^ k0;
-        v[1] = 0x646f72616e646f6dL ^ k1;
-        v[2] = 0x6c7967656e657261L ^ k0;
-        v[3] = 0x7465646279746573L ^ k1;
-
-        int end = data.length - (data.length % 8);
-        int i = 0;
-        while (i < end) {
-            long m = ((long) data[i] & 0xff)
-                    | (((long) data[i + 1] & 0xff) << 8)
-                    | (((long) data[i + 2] & 0xff) << 16)
-                    | (((long) data[i + 3] & 0xff) << 24)
-                    | (((long) data[i + 4] & 0xff) << 32)
-                    | (((long) data[i + 5] & 0xff) << 40)
-                    | (((long) data[i + 6] & 0xff) << 48)
-                    | (((long) data[i + 7] & 0xff) << 56);
-
-            v[3] ^= m;
-            sipRound(v, C_ROUNDS);
-            v[0] ^= m;
-
-            i += 8;
-        }
-
-        long b = ((long) data.length) << 56;
-        int left = data.length & 7;
-        switch (left) {
-            case 7:
-                b |= ((long) data[end + 6] & 0xff) << 48;
-            case 6:
-                b |= ((long) data[end + 5] & 0xff) << 40;
-            case 5:
-                b |= ((long) data[end + 4] & 0xff) << 32;
-            case 4:
-                b |= ((long) data[end + 3] & 0xff) << 24;
-            case 3:
-                b |= ((long) data[end + 2] & 0xff) << 16;
-            case 2:
-                b |= ((long) data[end + 1] & 0xff) << 8;
-            case 1:
-                b |= ((long) data[end] & 0xff);
-                break;
-            default:
-                break;
-        }
-
-        v[3] ^= b;
-        sipRound(v, C_ROUNDS);
-        v[0] ^= b;
-
-        v[2] ^= 0xff;
-        sipRound(v, D_ROUNDS);
-
-        return v[0] ^ v[1] ^ v[2] ^ v[3];
+        return hash(data, k0, k1, 2, 4);
     }
 
-    private static void sipRound(long[] v, int rounds) {
-        for (int i = 0; i < rounds; i++) {
-            v[0] += v[1];
-            v[1] = rotl(v[1], 13);
-            v[1] ^= v[0];
-            v[0] = rotl(v[0], 32);
-
-            v[2] += v[3];
-            v[3] = rotl(v[3], 16);
-            v[3] ^= v[2];
-
-            v[0] += v[3];
-            v[3] = rotl(v[3], 21);
-            v[3] ^= v[0];
-
-            v[2] += v[1];
-            v[1] = rotl(v[1], 17);
-            v[1] ^= v[2];
-            v[2] = rotl(v[2], 32);
-        }
+    /** SipHash-1-2, as in Redis. */
+    public static long hash12(byte[] data, long k0, long k1) {
+        return hash(data, k0, k1, 1, 2);
     }
 
-    private static long rotl(long x, int b) {
-        return (x << b) | (x >>> (64 - b));
+    private static long hash(byte[] data, long k0, long k1, int cRounds, int dRounds) {
+        long v0 = 0x736f6d6570736575L ^ k0;
+        long v1 = 0x646f72616e646f6dL ^ k1;
+        long v2 = 0x6c7967656e657261L ^ k0;
+        long v3 = 0x7465646279746573L ^ k1;
+
+        int len = data.length;
+        int end = len & ~7;
+        for (int i = 0; i < end; i += 8) {
+            long m = (long) LONG_LE.get(data, i);
+            v3 ^= m;
+            for (int r = 0; r < cRounds; r++) {
+                v0 += v1; v1 = Long.rotateLeft(v1, 13); v1 ^= v0; v0 = Long.rotateLeft(v0, 32);
+                v2 += v3; v3 = Long.rotateLeft(v3, 16); v3 ^= v2;
+                v0 += v3; v3 = Long.rotateLeft(v3, 21); v3 ^= v0;
+                v2 += v1; v1 = Long.rotateLeft(v1, 17); v1 ^= v2; v2 = Long.rotateLeft(v2, 32);
+            }
+            v0 ^= m;
+        }
+
+        long b = ((long) len) << 56;
+        for (int i = len - 1; i >= end; i--) {
+            b |= ((long) data[i] & 0xff) << ((i - end) * 8);
+        }
+
+        v3 ^= b;
+        for (int r = 0; r < cRounds; r++) {
+            v0 += v1; v1 = Long.rotateLeft(v1, 13); v1 ^= v0; v0 = Long.rotateLeft(v0, 32);
+            v2 += v3; v3 = Long.rotateLeft(v3, 16); v3 ^= v2;
+            v0 += v3; v3 = Long.rotateLeft(v3, 21); v3 ^= v0;
+            v2 += v1; v1 = Long.rotateLeft(v1, 17); v1 ^= v2; v2 = Long.rotateLeft(v2, 32);
+        }
+        v0 ^= b;
+
+        v2 ^= 0xff;
+        for (int r = 0; r < dRounds; r++) {
+            v0 += v1; v1 = Long.rotateLeft(v1, 13); v1 ^= v0; v0 = Long.rotateLeft(v0, 32);
+            v2 += v3; v3 = Long.rotateLeft(v3, 16); v3 ^= v2;
+            v0 += v3; v3 = Long.rotateLeft(v3, 21); v3 ^= v0;
+            v2 += v1; v1 = Long.rotateLeft(v1, 17); v1 ^= v2; v2 = Long.rotateLeft(v2, 32);
+        }
+        return v0 ^ v1 ^ v2 ^ v3;
     }
 }

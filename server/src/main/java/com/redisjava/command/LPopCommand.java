@@ -16,10 +16,26 @@ import com.redisjava.protocol.RespToken;
 public class LPopCommand implements Command {
 
     @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
     public void execute(Connection conn, RespToken[] args) {
-        if (args.length < 2) {
+        // LPOP key [count]
+        if (args.length != 2 && args.length != 3) {
             conn.write(Responses.ERR_WRONG_ARGS);
             return;
+        }
+
+        long count = -1; // -1: no count given, reply with a single element
+        if (args.length == 3) {
+            Long parsed = IncrCommand.parseStrictLong(args[2].getData());
+            if (parsed == null || parsed < 0) {
+                conn.writeError("ERR value is out of range, must be positive");
+                return;
+            }
+            count = parsed;
         }
 
         Db db = Db.getInstance();
@@ -27,7 +43,11 @@ public class LPopCommand implements Command {
         RedisObject obj = db.getObject(key);
 
         if (obj == null) {
-            conn.writeNullBulkString();
+            if (count < 0) {
+                conn.writeNullBulkString();
+            } else {
+                conn.write(NULL_ARRAY);
+            }
             return;
         }
         if (!obj.isList()) {
@@ -36,16 +56,21 @@ public class LPopCommand implements Command {
         }
 
         RedisList list = obj.asList();
-        byte[] val = list.lpop();
-
-        if (val == null) {
-            conn.writeNullBulkString();
+        if (count < 0) {
+            conn.writeBulkString(list.lpop());
         } else {
-            conn.writeBulkString(val);
-            // Remove key if list is now empty (Redis semantics)
-            if (list.isEmpty()) {
-                db.del(key);
+            int n = (int) Math.min(count, list.llen());
+            conn.writeArrayStart(n);
+            for (int i = 0; i < n; i++) {
+                conn.writeBulkString(list.lpop());
             }
         }
+
+        // Remove key if list is now empty (Redis semantics)
+        if (list.isEmpty()) {
+            db.del(key);
+        }
     }
+
+    private static final byte[] NULL_ARRAY = "*-1\r\n".getBytes();
 }

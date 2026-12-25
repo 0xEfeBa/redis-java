@@ -49,5 +49,10 @@ public class UnsubscribeCommand implements Command {
                 }
             }
         }
+
+        // Back to a normal client once no subscriptions remain
+        if (registry.getSubscriptions(conn).isEmpty()) {
+            conn.setOutputBufferLimit(Connection.DEFAULT_OUTPUT_BUFFER_LIMIT);
+        }
     }
 }

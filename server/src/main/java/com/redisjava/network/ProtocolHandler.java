@@ -68,4 +68,13 @@ public interface ProtocolHandler {
     default void onCron(long now) {
         // Default: no action
     }
+
+    /**
+     * Called at the end of every event loop iteration, after commands were
+     * processed and before replies are sent and the loop waits for I/O
+     * (Redis's {@code beforeSleep}).
+     */
+    default void beforeSleep() {
+        // Default: no action
+    }
 }

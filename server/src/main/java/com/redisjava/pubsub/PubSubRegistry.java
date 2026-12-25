@@ -179,7 +179,7 @@ public class PubSubRegistry {
     }
 
     /**
-     * Clears all subscriptions. <strong>For testing only.</strong>
+     * Clears all subscriptions (used by tests and when the server stops).
      */
     public void reset() {
         channels.clear();

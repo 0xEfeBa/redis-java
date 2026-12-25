@@ -26,6 +26,16 @@ import com.redisjava.protocol.RespToken;
 public class BfAddCommand implements Command {
 
     @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean denyOom() {
+        return true;
+    }
+
+    @Override
     public void execute(Connection conn, RespToken[] args) {
         if (args.length != 3) {
             conn.write(Responses.ERR_WRONG_ARGS);
@@ -42,7 +52,7 @@ public class BfAddCommand implements Command {
         if (obj == null) {
             // Create with defaults
             bf = new BloomFilter(1000, 0.01);
-            db.set(key, RedisObject.bloom(bf));
+            db.set(key, RedisObject.bloom(bf, db.getMemoryManager()));
         } else if (obj.isBloom()) {
             bf = obj.asBloom();
         } else {

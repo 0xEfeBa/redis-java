@@ -3,7 +3,6 @@ package com.redisjava.command;
 import com.redisjava.datastruct.Db;
 import com.redisjava.datastruct.RedisList;
 import com.redisjava.datastruct.RedisObject;
-import com.redisjava.memory.EvictionManager;
 import com.redisjava.network.Connection;
 import com.redisjava.protocol.RespToken;
 
@@ -18,15 +17,19 @@ import com.redisjava.protocol.RespToken;
 public class RPushCommand implements Command {
 
     @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean denyOom() {
+        return true;
+    }
+
+    @Override
     public void execute(Connection conn, RespToken[] args) {
         if (args.length < 3) {
             conn.write(Responses.ERR_WRONG_ARGS);
-            return;
-        }
-
-        EvictionManager em = EvictionManager.getInstance();
-        if (em != null && !em.ensureMemory()) {
-            conn.write(Responses.OOM_ERROR);
             return;
         }
 
@@ -37,8 +40,9 @@ public class RPushCommand implements Command {
         RedisList list;
 
         if (obj == null) {
-            list = new RedisList();
+            list = new RedisList(db.getMemoryManager());
             obj = RedisObject.list(list);
+            db.set(key, obj); // only when created: re-setting would drop the key's TTL
         } else if (!obj.isList()) {
             conn.write(Responses.WRONG_TYPE_ERROR);
             return;
@@ -49,8 +53,6 @@ public class RPushCommand implements Command {
         for (int i = 2; i < args.length; i++) {
             list.rpush(args[i].getData());
         }
-
-        db.set(key, obj);
 
         conn.writeInteger(list.llen());
     }

@@ -20,8 +20,8 @@ public class HGetCommand implements Command {
         byte[] keyBytes = args[1].getBulkString();
         byte[] fieldBytes = args[2].getBulkString();
 
-        RString key = RString.fromBytes(keyBytes, memoryManager);
-        RedisObject obj = db.get(key);
+        byte[] key = keyBytes; // plain bytes: an RString here would leak off-heap memory
+        RedisObject obj = db.getObject(key);
 
         if (obj == null) {
             conn.writeNullBulkString();

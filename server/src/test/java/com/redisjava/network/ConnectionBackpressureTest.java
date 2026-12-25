@@ -72,7 +72,8 @@ public class ConnectionBackpressureTest {
 
         @Override
         public void handle(Connection conn, ByteBuffer buffer) {
-            // 1 MB + 1 byte yaz — maksimum kuyruk boyutunu aşar
+            // Sınırı 1 MB'a indir, sonra 1 MB + 1 byte yaz — kuyruk sınırını aşar
+            conn.setOutputBufferLimit(1024 * 1024);
             conn.write(new byte[1024 * 1024 + 1]);
         }
 

@@ -2,7 +2,6 @@ package com.redisjava.command;
 
 import com.redisjava.datastruct.Db;
 import com.redisjava.network.Connection;
-import com.redisjava.persistence.AofManager;
 import com.redisjava.protocol.RespToken;
 
 /**
@@ -12,6 +11,11 @@ import com.redisjava.protocol.RespToken;
  * Returns: 1 if timeout was removed, 0 otherwise.
  */
 public class PersistCommand implements Command {
+
+    @Override
+    public boolean isWrite() {
+        return true;
+    }
 
     @Override
     public void execute(Connection connection, RespToken[] args) {
@@ -28,10 +32,6 @@ public class PersistCommand implements Command {
 
         boolean removed = Db.getInstance().persistIfHasExpire(key);
         if (removed) {
-            AofManager aof = AofManager.getInstance();
-            if (aof != null && aof.isEnabled()) {
-                aof.append(args);
-            }
             connection.writeInteger(1);
         } else {
             connection.writeInteger(0);

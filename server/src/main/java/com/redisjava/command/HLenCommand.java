@@ -18,8 +18,8 @@ public class HLenCommand implements Command {
         MemoryManager memoryManager = db.getMemoryManager();
 
         byte[] keyBytes = args[1].getBulkString();
-        RString key = RString.fromBytes(keyBytes, memoryManager);
-        RedisObject obj = db.get(key);
+        byte[] key = keyBytes; // plain bytes: an RString here would leak off-heap memory
+        RedisObject obj = db.getObject(key);
 
         if (obj == null) {
             conn.writeInteger(0);

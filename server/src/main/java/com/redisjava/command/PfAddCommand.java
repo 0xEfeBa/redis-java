@@ -20,6 +20,20 @@ import com.redisjava.protocol.RespToken;
  */
 public class PfAddCommand implements Command {
 
+    private static final byte[] WRONG_TYPE_HLL =
+            "-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n".getBytes();
+
+
+    @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean denyOom() {
+        return true;
+    }
+
     @Override
     public void execute(Connection conn, RespToken[] args) {
         if (args.length < 3) {
@@ -35,11 +49,11 @@ public class PfAddCommand implements Command {
 
         if (obj == null) {
             hll = new HyperLogLog();
-            db.set(key, RedisObject.hll(hll));
+            db.set(key, RedisObject.hll(hll, db.getMemoryManager()));
         } else if (obj.isHll()) {
             hll = obj.asHll();
         } else {
-            conn.write(Responses.WRONG_TYPE_ERROR);
+            conn.write(WRONG_TYPE_HLL);
             return;
         }
 

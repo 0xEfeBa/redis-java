@@ -30,6 +30,19 @@ public class ServerStats {
     }
 
     /**
+     * Zeroes all counters (called when the server stops).
+     */
+    public void reset() {
+        totalConnections = 0;
+        totalCommands = 0;
+        currentConnections = 0;
+        keyspaceHits = 0;
+        keyspaceMisses = 0;
+        expiredKeys = 0;
+        evictedKeys = 0;
+    }
+
+    /**
      * Called when a new connection is accepted.
      */
     public void connectionOpened() {

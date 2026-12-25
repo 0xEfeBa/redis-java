@@ -47,9 +47,13 @@ public class SlabCache {
 
         else {
             chunk = new Chunk(objectSize);
+            try {
+                memoryManager.registerChunk(chunk);
+            } catch (RuntimeException e) {
+                chunk.destroy();
+                throw e;
+            }
             partialList.addFirst(chunk);
-
-            memoryManager.registerChunk(chunk);
         }
 
         long address = chunk.alloc();
@@ -70,22 +74,21 @@ public class SlabCache {
      */
     public void notifyFree(Chunk chunk) {
 
-        if (isInList(chunk, fullList)) {
+        if (chunk.listOwner == fullList) {
             fullList.remove(chunk);
             partialList.addFirst(chunk);
         }
 
-        if (chunk.isEmpty()) {
-            if (isInList(chunk, partialList)) {
-                partialList.remove(chunk);
+        if (chunk.isEmpty() && chunk.listOwner == partialList) {
+            partialList.remove(chunk);
+            if (freeList.isEmpty()) {
+                // Keep one empty chunk per size class to absorb alloc/free churn
                 freeList.addFirst(chunk);
+            } else {
+                // Give the rest back so other size classes can use the memory
+                memoryManager.releaseChunk(chunk);
             }
         }
-    }
-
-    private boolean isInList(Chunk chunk, ChunkListHead list) {
-        // Updated to use getters
-        return chunk.getPrev() != null || chunk.getNext() != null || list.head == chunk;
     }
 
     public int getObjectSize() {
@@ -104,6 +107,7 @@ public class SlabCache {
         }
 
         void addFirst(Chunk chunk) {
+            chunk.listOwner = this;
             chunk.setPrev(null);
             chunk.setNext(head);
             if (head != null) {
@@ -127,6 +131,7 @@ public class SlabCache {
 
             chunk.setPrev(null);
             chunk.setNext(null);
+            chunk.listOwner = null;
         }
 
         Chunk removeFirst() {
@@ -138,6 +143,7 @@ public class SlabCache {
                 head.setPrev(null);
             }
             first.setNext(null);
+            first.listOwner = null;
             return first;
         }
     }

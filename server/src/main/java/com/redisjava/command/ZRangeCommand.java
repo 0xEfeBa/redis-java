@@ -59,9 +59,7 @@ public class ZRangeCommand implements Command {
             conn.writeBulkString(e.member);
             if (withScores) {
                 // Score formatted like Redis: no trailing zeros when integer
-                String scoreStr = (e.score == Math.floor(e.score) && !Double.isInfinite(e.score))
-                        ? String.valueOf((long) e.score)
-                        : String.valueOf(e.score);
+                String scoreStr = ZScores.format(e.score);
                 conn.writeBulkString(scoreStr.getBytes());
             }
         }

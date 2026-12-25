@@ -98,4 +98,11 @@ public class TtlReaper {
     public int getCurrentSamples() {
         return currentSamples;
     }
+
+    /**
+     * Restores the initial sample size (called when the server stops).
+     */
+    public void reset() {
+        currentSamples = MIN_SAMPLES;
+    }
 }

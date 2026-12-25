@@ -15,6 +15,10 @@ import com.redisjava.protocol.RespToken;
  */
 public class PfCountCommand implements Command {
 
+    private static final byte[] WRONG_TYPE_HLL =
+            "-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n".getBytes();
+
+
     @Override
     public void execute(Connection conn, RespToken[] args) {
         if (args.length < 2) {
@@ -33,7 +37,7 @@ public class PfCountCommand implements Command {
                 return;
             }
             if (!obj.isHll()) {
-                conn.write(Responses.WRONG_TYPE_ERROR);
+                conn.write(WRONG_TYPE_HLL);
                 return;
             }
             conn.writeInteger(obj.asHll().count());
@@ -44,7 +48,7 @@ public class PfCountCommand implements Command {
                 RedisObject obj = db.getObject(args[i].getData());
                 if (obj == null) continue;
                 if (!obj.isHll()) {
-                    conn.write(Responses.WRONG_TYPE_ERROR);
+                    conn.write(WRONG_TYPE_HLL);
                     return;
                 }
                 merged.merge(obj.asHll());

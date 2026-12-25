@@ -140,4 +140,15 @@ public class DictTest {
         }
         assertEquals(3, count);
     }
+
+    // ── LRU tahliyesi seyrek tabloda anahtarı her zaman bulmalı ───────────
+    @Test
+    public void testEvictOneLru_singleKey_alwaysFound() {
+        // Random bucket probes alone missed a lone key ~27% of the time
+        for (long now = 1; now <= 500; now++) {
+            dict.put("only".getBytes(), RedisObject.string(new RString("v".getBytes(), mem)), 0);
+            assertTrue(dict.evictOneLru(20, now), "evicted at now=" + now);
+            assertEquals(0, dict.size());
+        }
+    }
 }

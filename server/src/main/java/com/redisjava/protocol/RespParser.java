@@ -23,8 +23,8 @@ public class RespParser {
     private static final byte CR = '\r';
     private static final byte LF = '\n';
 
-    // Security: Maximum allowed bulk string size (64MB) to prevent OOM attacks
-    private static final int MAX_BULK_SIZE = 64 * 1024 * 1024;
+    // Maximum allowed bulk string size, Redis's default proto-max-bulk-len (512MB)
+    private static final int MAX_BULK_SIZE = 512 * 1024 * 1024;
 
     // Parser states
     private static final int STATE_READ_TYPE = 0;

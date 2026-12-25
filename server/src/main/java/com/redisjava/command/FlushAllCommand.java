@@ -11,6 +11,11 @@ import com.redisjava.protocol.RespToken;
 public class FlushAllCommand implements Command {
 
     @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
     public void execute(Connection connection, RespToken[] args) {
         Db.getInstance().flushAll();
         connection.write(Responses.OK);

@@ -1,6 +1,9 @@
 package com.redisjava.protocol;
 
+import com.redisjava.memory.EvictionManager;
+
 import com.redisjava.command.Command;
+import com.redisjava.command.CommandArity;
 import com.redisjava.command.CommandRegistry;
 import com.redisjava.command.Responses;
 import com.redisjava.datastruct.Db;
@@ -10,6 +13,7 @@ import com.redisjava.network.ProtocolHandler;
 import java.nio.ByteBuffer;
 import java.util.WeakHashMap;
 
+import com.redisjava.persistence.AofManager;
 import com.redisjava.persistence.TtlReaper;
 import com.redisjava.stats.ServerStats;
 
@@ -73,6 +77,10 @@ public class RedisProtocolHandler implements ProtocolHandler {
             try {
                 while (token != null) {
                     processCommand(connection, token);
+                    if (connection.isCloseAfterReply()) {
+                        buffer.position(buffer.limit()); // QUIT: ignore what follows
+                        break;
+                    }
                     token = parser.parse(buffer);
                 }
             } finally {
@@ -112,11 +120,40 @@ public class RedisProtocolHandler implements ProtocolHandler {
         byte[] cmdName = cmdToken.getData();
         Command cmd = commandRegistry.lookup(cmdName, 0, cmdName.length);
 
-        if (cmd != null) {
-            ServerStats.getInstance().commandExecuted();
-            cmd.execute(connection, args);
-        } else {
-            connection.write(Responses.ERR_UNKNOWN_COMMAND);
+        if (cmd == null) {
+            byte[][] raw = new byte[args.length][];
+            for (int i = 0; i < args.length; i++) {
+                raw[i] = args[i].getData();
+            }
+            connection.write(CommandArity.unknownCommand(raw));
+            return;
+        }
+
+        byte[] arityError = CommandArity.check(cmdName, args.length);
+        if (arityError != null) {
+            connection.write(arityError);
+            return;
+        }
+
+        ServerStats.getInstance().commandExecuted();
+
+        // Like Redis: commands that may grow memory are checked (and keys evicted)
+        // before they run, so no command is ever cut off half way
+        if (cmd.denyOom()) {
+            EvictionManager evictionManager = EvictionManager.getInstance();
+            if (evictionManager != null && !evictionManager.ensureMemory()) {
+                connection.write(Responses.ERR_OOM);
+                return;
+            }
+        }
+
+        cmd.execute(connection, args);
+
+        if (cmd.isWrite() && !cmd.propagatesItself()) {
+            AofManager aof = AofManager.getInstance();
+            if (aof != null && aof.isEnabled()) {
+                aof.append(args);
+            }
         }
     }
 
@@ -131,6 +168,15 @@ public class RedisProtocolHandler implements ProtocolHandler {
         ServerStats.getInstance().connectionClosed();
         // Explicit cleanup (WeakHashMap will also handle this automatically)
         parsers.remove(connection);
+    }
+
+    @Override
+    public void beforeSleep() {
+        // Write this iteration's commands to the AOF before replies go out
+        AofManager aof = AofManager.getInstance();
+        if (aof != null) {
+            aof.beforeSleep();
+        }
     }
 
     @Override

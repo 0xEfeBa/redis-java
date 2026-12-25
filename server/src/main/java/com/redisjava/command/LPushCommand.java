@@ -3,9 +3,7 @@ package com.redisjava.command;
 import com.redisjava.datastruct.Db;
 import com.redisjava.datastruct.RedisList;
 import com.redisjava.datastruct.RedisObject;
-import com.redisjava.memory.EvictionManager;
 import com.redisjava.network.Connection;
-import com.redisjava.persistence.AofManager;
 import com.redisjava.protocol.RespToken;
 
 /**
@@ -19,17 +17,20 @@ import com.redisjava.protocol.RespToken;
 public class LPushCommand implements Command {
 
     @Override
+    public boolean isWrite() {
+        return true;
+    }
+
+    @Override
+    public boolean denyOom() {
+        return true;
+    }
+
+    @Override
     public void execute(Connection conn, RespToken[] args) {
         // args[0] = "LPUSH", args[1] = key, args[2..] = values
         if (args.length < 3) {
             conn.write(Responses.ERR_WRONG_ARGS);
-            return;
-        }
-
-        // Proactive eviction before write
-        EvictionManager em = EvictionManager.getInstance();
-        if (em != null && !em.ensureMemory()) {
-            conn.write(Responses.OOM_ERROR);
             return;
         }
 
@@ -40,8 +41,9 @@ public class LPushCommand implements Command {
         RedisList list;
 
         if (obj == null) {
-            list = new RedisList();
+            list = new RedisList(db.getMemoryManager());
             obj = RedisObject.list(list);
+            db.set(key, obj); // only when created: re-setting would drop the key's TTL
         } else if (!obj.isList()) {
             conn.write(Responses.WRONG_TYPE_ERROR);
             return;
@@ -55,14 +57,6 @@ public class LPushCommand implements Command {
             list.lpush(args[i].getData());
         }
 
-        // Persist the key (insert or update in place — no TTL for lists by default)
-        db.set(key, obj);
-
-        // AOF persistence: append the original command
-        AofManager aof = AofManager.getInstance();
-        if (aof != null) {
-            aof.append(args);
-        }
 
         conn.writeInteger(list.llen());
     }

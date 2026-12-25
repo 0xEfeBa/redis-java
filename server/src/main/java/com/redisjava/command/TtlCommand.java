@@ -15,6 +15,22 @@ import com.redisjava.protocol.RespToken;
  */
 public class TtlCommand implements Command {
 
+    /** true for PTTL (milliseconds), false for TTL (seconds). */
+    private final boolean millis;
+
+    /** TTL key. */
+    public TtlCommand() {
+        this(false);
+    }
+
+    /**
+     * @param millis true for PTTL, which replies in milliseconds.
+     */
+    public TtlCommand(boolean millis) {
+        this.millis = millis;
+    }
+
+
     @Override
     public void execute(Connection connection, RespToken[] args) {
         if (args.length != 2) {
@@ -28,8 +44,8 @@ public class TtlCommand implements Command {
             return;
         }
 
-        long ttlSeconds = Db.getInstance().ttlSeconds(key);
-        connection.writeInteger(ttlSeconds);
+        Db db = Db.getInstance();
+        connection.writeInteger(millis ? db.ttlMs(key) : db.ttlSeconds(key));
     }
 }
 

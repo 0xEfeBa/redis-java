@@ -8,13 +8,16 @@ import com.redisjava.memory.MemoryManager;
  */
 class DictEntry {
     final RString key;
+    /** Cached hash of the key, so rehashing and lookups never hash it again. */
+    final int hash;
     RedisObject value;
     long expireAtMs;    // 0 = no expiry
     long lastAccessMs;
     DictEntry next;
 
-    DictEntry(RString key, RedisObject value) {
+    DictEntry(RString key, RedisObject value, int hash) {
         this.key = key;
+        this.hash = hash;
         this.value = value;
         this.expireAtMs = 0;
         this.lastAccessMs = System.currentTimeMillis();
@@ -41,13 +44,23 @@ public class Dict {
     /** Max empty buckets skipped in one rehashStep call (prevents long stalls). */
     private static final int   MAX_EMPTY_VISITS  = 10;
 
-    private static final long SIPHASH_KEY_0 = 0x0706050403020100L;
-    private static final long SIPHASH_KEY_1 = 0x0f0e0d0c0b0a0908L;
+    /** Random per process, like Redis, so bucket positions cannot be predicted. */
+    private static final long SIPHASH_KEY_0;
+    private static final long SIPHASH_KEY_1;
+
+    static {
+        java.security.SecureRandom random = new java.security.SecureRandom();
+        SIPHASH_KEY_0 = random.nextLong();
+        SIPHASH_KEY_1 = random.nextLong();
+    }
 
     /** Primary table. During rehash this is the source. */
     private DictEntry[] ht0;
     /** Rehash target table; null when not rehashing. */
     private DictEntry[] ht1;
+
+    /** While true (AOF loading) keys never count as expired, as in Redis. */
+    private boolean loading;
     /** Current bucket being migrated; -1 means no rehash in progress. */
     private int rehashIndex = -1;
 
@@ -89,13 +102,15 @@ public class Dict {
 
         // Always write to the active (newest) table
         DictEntry[] target = isRehashing() ? ht1 : ht0;
-        int index = hash(key) & (target.length - 1);
-        DictEntry entry = target[index];
+        int h = hash(key);
+        int index = h & (target.length - 1);
 
         // If key already exists in either table, update in place
-        DictEntry existing = findEntry(key);
+        DictEntry existing = findEntry(key, h);
         if (existing != null) {
-            existing.value.free(memory);
+            if (existing.value != value) {
+                existing.value.free(memory);
+            }
             existing.value = value;
             existing.expireAtMs = expireAtMs;
             existing.lastAccessMs = System.currentTimeMillis();
@@ -104,7 +119,7 @@ public class Dict {
 
         // New entry — insert at head of chain in target table
         RString keyStr = new RString(key, memory);
-        DictEntry newEntry = new DictEntry(keyStr, value);
+        DictEntry newEntry = new DictEntry(keyStr, value, h);
         newEntry.expireAtMs = expireAtMs;
         newEntry.next = target[index];
         target[index] = newEntry;
@@ -132,12 +147,13 @@ public class Dict {
         long now = System.currentTimeMillis();
 
         // Search ht0 first
-        int idx0 = hash(key) & (ht0.length - 1);
+        int h = hash(key);
+        int idx0 = h & (ht0.length - 1);
         DictEntry prev = null;
         DictEntry entry = ht0[idx0];
         while (entry != null) {
-            if (entry.key.equals(key)) {
-                if (entry.expireAtMs > 0 && entry.expireAtMs <= now) {
+            if (entry.hash == h && entry.key.equals(key)) {
+                if (isExpired(entry, now)) {
                     removeEntryFrom(ht0, idx0, prev, entry);
                     return null;
                 }
@@ -150,12 +166,12 @@ public class Dict {
 
         // If rehashing, also search ht1
         if (isRehashing()) {
-            int idx1 = hash(key) & (ht1.length - 1);
+            int idx1 = h & (ht1.length - 1);
             prev = null;
             entry = ht1[idx1];
             while (entry != null) {
-                if (entry.key.equals(key)) {
-                    if (entry.expireAtMs > 0 && entry.expireAtMs <= now) {
+                if (entry.hash == h && entry.key.equals(key)) {
+                    if (isExpired(entry, now)) {
                         removeEntryFrom(ht1, idx1, prev, entry);
                         return null;
                     }
@@ -178,8 +194,9 @@ public class Dict {
     public boolean remove(byte[] key) {
         rehashStep();
 
-        if (removeFrom(ht0, key)) return true;
-        if (isRehashing() && removeFrom(ht1, key)) return true;
+        int h = hash(key);
+        if (removeFrom(ht0, key, h)) return true;
+        if (isRehashing() && removeFrom(ht1, key, h)) return true;
         return false;
     }
 
@@ -207,12 +224,26 @@ public class Dict {
     public long ttlMs(byte[] key, long nowMs) {
         DictEntry e = findEntryRaw(key);
         if (e == null) return -2;
-        if (e.expireAtMs > 0 && e.expireAtMs <= nowMs) {
+        if (isExpired(e, nowMs)) {
             remove(key);
             return -2;
         }
         if (e.expireAtMs == 0) return -1;
         return Math.max(0, e.expireAtMs - nowMs);
+    }
+
+    /**
+     * Returns the absolute expiry time of a live key.
+     *
+     * @param key   Key bytes.
+     * @param nowMs Current time in ms.
+     * @return 0 if the key has no expiry or does not exist, otherwise the expiry in ms since epoch.
+     */
+    public long expireAtMs(byte[] key, long nowMs) {
+        long ttl = ttlMs(key, nowMs);
+        if (ttl < 0) return 0;
+        DictEntry e = findEntryRaw(key);
+        return e == null ? 0 : e.expireAtMs;
     }
 
     /**
@@ -271,44 +302,92 @@ public class Dict {
     /**
      * Evicts one key using approximate LRU sampling.
      *
-     * @param samples Number of random buckets to inspect.
-     * @param nowMs   Current time in ms (used as PRNG seed).
+     * @param samples Number of samples.
+     * @param nowMs   Current time in ms.
      * @return true if a key was evicted.
      */
     public boolean evictOneLru(int samples, long nowMs) {
-        if (samples <= 0 || size == 0) return false;
+        return evictOneLru(samples, nowMs, false) != null;
+    }
 
-        DictEntry best = null;
-        int bestIndex = -1;
+    /**
+     * Evicts the least recently used of a sample of keys.
+     *
+     * @param samples      Number of keys to sample.
+     * @param nowMs        Current time in ms.
+     * @param volatileOnly true to consider only keys with a TTL ({@code volatile-lru}).
+     * @return The evicted key, or null if no eligible key exists.
+     */
+    public byte[] evictOneLru(int samples, long nowMs, boolean volatileOnly) {
+        if (samples <= 0 || size == 0) return null;
+
+        // Like Redis's dictGetSomeKeys: walk consecutive buckets from a random
+        // start until `samples` candidates are seen (at most samples*10 buckets).
+        // Independent random probes could miss the oldest key in a small table.
+        long rnd = xorshift64(nowMs ^ 0x9E3779B97F4A7C15L ^ System.nanoTime());
+        int start = (int) rnd;
+        int maxBuckets = Math.max(samples * 10, 16);
+
+        int[] found = new int[1];
+        DictEntry best = scanForLru(ht0, start, samples, maxBuckets, nowMs, volatileOnly, null, found);
         boolean bestInHt0 = true;
+        if (isRehashing()) {
+            DictEntry inHt1 = scanForLru(ht1, start, samples, maxBuckets, nowMs, volatileOnly, best, found);
+            if (inHt1 != best) {
+                best = inHt1;
+                bestInHt0 = false;
+            }
+        }
 
-        long rnd = nowMs ^ 0x9E3779B97F4A7C15L;
+        if (best == null && found[0] == 0) {
+            // Nothing eligible in the window (sparse table, or few volatile keys):
+            // walk the whole table so an eligible key is never missed.
+            found[0] = 0;
+            best = scanForLru(ht0, start, samples, Integer.MAX_VALUE, nowMs, volatileOnly, null, found);
+            bestInHt0 = true;
+            if (isRehashing()) {
+                DictEntry inHt1 = scanForLru(ht1, start, samples, Integer.MAX_VALUE, nowMs, volatileOnly, best, found);
+                if (inHt1 != best) {
+                    best = inHt1;
+                    bestInHt0 = false;
+                }
+            }
+        }
 
-        for (int i = 0; i < samples; i++) {
-            rnd = xorshift64(rnd);
+        if (best == null) return null;
 
-            // Alternate between ht0 and ht1 when rehashing for fairness
-            DictEntry[] table = (isRehashing() && (i % 2 == 1)) ? ht1 : ht0;
-            int mask = table.length - 1;
-            int idx = ((int) rnd) & mask;
+        byte[] key = best.key.getBytes();
+        DictEntry[] table = bestInHt0 ? ht0 : ht1;
+        return removeFrom(table, key, best.hash) ? key : null;
+    }
 
-            DictEntry entry = table[idx];
+    private static boolean isEvictable(DictEntry entry, long nowMs, boolean volatileOnly) {
+        boolean live = entry.expireAtMs == 0 || entry.expireAtMs > nowMs;
+        return live && (!volatileOnly || entry.expireAtMs > 0);
+    }
+
+    /**
+     * Walks up to {@code maxBuckets} buckets of {@code table} from {@code start},
+     * looking at up to {@code limit} eligible entries in total ({@code found}), and returns the least recently used one (or {@code best} if older).
+     */
+    private static DictEntry scanForLru(DictEntry[] table, int start, int limit, int maxBuckets,
+                                        long nowMs, boolean volatileOnly, DictEntry best, int[] found) {
+        if (table == null || found[0] >= limit) return best;
+        int mask = table.length - 1;
+        int buckets = Math.min(table.length, maxBuckets);
+        for (int n = 0; n < buckets && found[0] < limit; n++) {
+            DictEntry entry = table[(start + n) & mask];
             while (entry != null) {
-                if (entry.expireAtMs == 0 || entry.expireAtMs > nowMs) {
+                if (isEvictable(entry, nowMs, volatileOnly)) {
+                    found[0]++;
                     if (best == null || entry.lastAccessMs < best.lastAccessMs) {
                         best = entry;
-                        bestIndex = idx;
-                        bestInHt0 = (table == ht0);
                     }
                 }
                 entry = entry.next;
             }
         }
-
-        if (best == null) return false;
-
-        DictEntry[] table = bestInHt0 ? ht0 : ht1;
-        return removeFrom(table, best.key.getBytes());
+        return best;
     }
 
     /** @return Number of live entries. */
@@ -377,6 +456,63 @@ public class Dict {
     }
 
     /**
+     * Returns the keys that have not expired, in table order.
+     *
+     * @param nowMs Current time in ms.
+     * @return Copies of the live keys.
+     */
+    public java.util.List<byte[]> liveKeys(long nowMs) {
+        java.util.List<byte[]> keys = new java.util.ArrayList<>(size);
+        collectLive(ht0, nowMs, keys);
+        if (isRehashing()) collectLive(ht1, nowMs, keys);
+        return keys;
+    }
+
+    private void collectLive(DictEntry[] table, long nowMs, java.util.List<byte[]> out) {
+        for (DictEntry e : table) {
+            for (; e != null; e = e.next) {
+                if (!isExpired(e, nowMs)) out.add(e.key.getBytes());
+            }
+        }
+    }
+
+    /**
+     * Moves a value and its expiry from one key to another, replacing any value
+     * the destination held.
+     *
+     * @param src Source key.
+     * @param dst Destination key.
+     * @return false if the source key does not exist.
+     */
+    public boolean rename(byte[] src, byte[] dst) {
+        DictEntry e = findEntry(src);
+        if (e == null) return false;
+        if (java.util.Arrays.equals(src, dst)) return true;
+        RedisObject value = e.value;
+        long expireAtMs = e.expireAtMs;
+        detach(src);
+        put(dst, value, expireAtMs);
+        return true;
+    }
+
+    /** Unlinks an entry and frees its key, but leaves its value alone. */
+    private void detach(byte[] key) {
+        int h = hash(key);
+        for (DictEntry[] table : isRehashing() ? new DictEntry[][]{ht0, ht1} : new DictEntry[][]{ht0}) {
+            int idx = h & (table.length - 1);
+            DictEntry prev = null;
+            for (DictEntry e = table[idx]; e != null; prev = e, e = e.next) {
+                if (e.key.equals(key)) {
+                    if (prev == null) table[idx] = e.next; else prev.next = e.next;
+                    e.key.free(memory);
+                    size--;
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
      * Removes all entries and releases off-heap memory.
      */
     public void clear() {
@@ -423,7 +559,7 @@ public class Dict {
             DictEntry entry = ht0[rehashIndex];
             while (entry != null) {
                 DictEntry next = entry.next;
-                int idx1 = hash(entry.key.getBytes()) & (ht1.length - 1);
+                int idx1 = entry.hash & (ht1.length - 1);
                 entry.next = ht1[idx1];
                 ht1[idx1] = entry;
                 entry = next;
@@ -443,6 +579,25 @@ public class Dict {
         rehashIndex = -1;
     }
 
+    /**
+     * Turns loading mode on or off. While loading, expired keys are kept so that
+     * replayed commands see the same data they saw when they first ran.
+     *
+     * @param loading true while the AOF is being replayed.
+     */
+    public void setLoading(boolean loading) {
+        this.loading = loading;
+    }
+
+    /** @return true while the AOF is being replayed. */
+    public boolean isLoading() {
+        return loading;
+    }
+
+    private boolean isExpired(DictEntry entry, long nowMs) {
+        return !loading && entry.expireAtMs > 0 && entry.expireAtMs <= nowMs;
+    }
+
     // ── Private helpers ──────────────────────────────────────────────────
 
     /**
@@ -450,10 +605,14 @@ public class Dict {
      * Returns null if not found or expired.
      */
     private DictEntry findEntry(byte[] key) {
+        return findEntry(key, hash(key));
+    }
+
+    private DictEntry findEntry(byte[] key, int h) {
         long now = System.currentTimeMillis();
-        DictEntry e = findInTable(ht0, key);
-        if (e == null && isRehashing()) e = findInTable(ht1, key);
-        if (e != null && e.expireAtMs > 0 && e.expireAtMs <= now) {
+        DictEntry e = findInTable(ht0, key, h);
+        if (e == null && isRehashing()) e = findInTable(ht1, key, h);
+        if (e != null && isExpired(e, now)) {
             remove(key);
             return null;
         }
@@ -464,28 +623,29 @@ public class Dict {
      * Like findEntry but skips expiry check (used by ttlMs to avoid recursion).
      */
     private DictEntry findEntryRaw(byte[] key) {
-        DictEntry e = findInTable(ht0, key);
-        if (e == null && isRehashing()) e = findInTable(ht1, key);
+        int h = hash(key);
+        DictEntry e = findInTable(ht0, key, h);
+        if (e == null && isRehashing()) e = findInTable(ht1, key, h);
         return e;
     }
 
-    private DictEntry findInTable(DictEntry[] table, byte[] key) {
-        int idx = hash(key) & (table.length - 1);
+    private DictEntry findInTable(DictEntry[] table, byte[] key, int h) {
+        int idx = h & (table.length - 1);
         DictEntry entry = table[idx];
         while (entry != null) {
-            if (entry.key.equals(key)) return entry;
+            if (entry.hash == h && entry.key.equals(key)) return entry;
             entry = entry.next;
         }
         return null;
     }
 
     /** Removes an entry from a specific table by key. */
-    private boolean removeFrom(DictEntry[] table, byte[] key) {
-        int idx = hash(key) & (table.length - 1);
+    private boolean removeFrom(DictEntry[] table, byte[] key, int h) {
+        int idx = h & (table.length - 1);
         DictEntry entry = table[idx];
         DictEntry prev = null;
         while (entry != null) {
-            if (entry.key.equals(key)) {
+            if (entry.hash == h && entry.key.equals(key)) {
                 removeEntryFrom(table, idx, prev, entry);
                 return true;
             }
@@ -526,7 +686,7 @@ public class Dict {
             while (entry != null && inspected < budget) {
                 inspected++;
                 DictEntry next = entry.next;
-                if (entry.expireAtMs > 0 && entry.expireAtMs <= nowMs) {
+                if (isExpired(entry, nowMs)) {
                     removeEntryFrom(table, idx, prev, entry);
                     expired++;
                     entry = next;
@@ -553,7 +713,7 @@ public class Dict {
     }
 
     private int hash(byte[] key) {
-        long h = SipHash.hash24(key, SIPHASH_KEY_0, SIPHASH_KEY_1);
+        long h = SipHash.hash12(key, SIPHASH_KEY_0, SIPHASH_KEY_1);
         return (int) (h ^ (h >>> 32));
     }
 

@@ -1,13 +1,31 @@
 package com.redisjava.memory;
 
 import com.redisjava.util.MemoryConstants;
+
+import java.util.HashMap;
+import java.util.Map;
+
 import static com.redisjava.util.MemoryConstants.*;
 
 /**
  * Main entry point for Off-Heap Memory Management.
  * <p>
- * This class coordinates Slab Allocation and Page Mapping to provide efficient,
- * zero-GC memory allocation.
+ * Allocations up to {@value MemoryConstants#MAX_SLAB_SIZE} bytes come from
+ * size-class slabs carved out of 16 MB chunks. Larger allocations ("huge",
+ * up to {@link #MAX_ALLOCATION_SIZE}) are taken directly from the OS.
+ * </p>
+ * <p>
+ * Used memory is the number of bytes handed out (slab slot sizes plus huge
+ * allocation sizes, plus on-heap data structures {@link #charge charged} to
+ * it), the same way Redis reports {@code used_memory}. Chunks that become
+ * empty are returned to the OS, keeping at most one spare per size class.
+ * </p>
+ * <p>
+ * Like Redis, the {@code maxmemory} limit is not enforced here: allocations
+ * never fail because of it, so a command can never be cut off half way.
+ * Write commands are checked against the limit before they run
+ * ({@link EvictionManager#ensureMemory()}), which evicts keys or rejects
+ * the command with an OOM error.
  * </p>
  * <p>
  * <b>WARNING:</b> {@value MemoryConstants#THREAD_SAFETY_WARNING}
@@ -15,11 +33,21 @@ import static com.redisjava.util.MemoryConstants.*;
  */
 public class MemoryManager {
 
+    /** Largest single allocation, matching Redis's default {@code proto-max-bulk-len}. */
+    public static final long MAX_ALLOCATION_SIZE = 512L * 1024 * 1024;
+
     private final SlabCache[] slabs;
-    private final Chunk[] allChunks;
+    private Chunk[] chunksById = new Chunk[16];
+    private int[] freeIds = new int[16];
     private final PageMap pageMap;
+    private final Map<Long, Long> hugeAllocations = new HashMap<>();
+
+    private final long maxMemory;
+
+    private int freeIdCount = 0;
+    private int nextId = 0;
     private int chunkCount = 0;
-    private final int maxChunks;
+    private long usedBytes = 0;
     private boolean isShutdown = false;
 
     /**
@@ -30,16 +58,36 @@ public class MemoryManager {
     }
 
     /**
-     * Creates a MemoryManager with custom maximum chunk limit.
+     * Creates a MemoryManager whose {@code maxmemory} is {@code maxChunks} × 16 MB.
      *
-     * @param maxChunks Maximum number of 16MB chunks allowed.
+     * @param maxChunks Memory limit expressed in 16MB chunks.
      */
     public MemoryManager(int maxChunks) {
+        this(chunksToBytes(maxChunks), true);
+    }
+
+    /**
+     * Creates a MemoryManager with a {@code maxmemory} limit in bytes, used by eviction.
+     *
+     * @param maxMemoryBytes The {@code maxmemory} limit.
+     * @return A new memory manager.
+     */
+    public static MemoryManager withMaxMemory(long maxMemoryBytes) {
+        if (maxMemoryBytes <= 0) {
+            throw new IllegalArgumentException("Max memory must be positive");
+        }
+        return new MemoryManager(maxMemoryBytes, true);
+    }
+
+    private static long chunksToBytes(int maxChunks) {
         if (maxChunks <= 0) {
             throw new IllegalArgumentException("Max chunks must be positive");
         }
-        this.maxChunks = maxChunks;
-        this.allChunks = new Chunk[maxChunks];
+        return (long) maxChunks * CHUNK_SIZE;
+    }
+
+    private MemoryManager(long maxMemory, boolean validated) {
+        this.maxMemory = maxMemory;
         this.pageMap = new PageMap();
 
         int classCount = 0;
@@ -52,23 +100,57 @@ public class MemoryManager {
         for (int s = MIN_SLAB_SIZE; s <= MAX_SLAB_SIZE; s *= 2) {
             slabs[index++] = new SlabCache(s, this);
         }
+
     }
 
     /**
      * Allocates off-heap memory of the requested size.
      *
-     * @param size Size in bytes. Will be rounded up to the nearest slab size.
+     * @param size Size in bytes. Small sizes are rounded up to the nearest slab size.
      * @return The 64-bit absolute memory address.
-     * @throws IllegalArgumentException if size is invalid or too large.
+     * @throws IllegalArgumentException if size is not positive or above {@link #MAX_ALLOCATION_SIZE}.
      */
     public long alloc(int size) {
         if (size <= 0)
             throw new IllegalArgumentException("Size must be positive");
         if (size > MAX_SLAB_SIZE)
-            throw new IllegalArgumentException("Huge pages not supported yet (>16KB): " + size);
+            return allocHuge(size);
 
         SlabCache slab = getSlabCache(size);
-        return slab.alloc();
+        int slotSize = slab.getObjectSize();
+        long address = slab.alloc();
+        usedBytes += slotSize;
+        return address;
+    }
+
+    private long allocHuge(int size) {
+        if (size > MAX_ALLOCATION_SIZE) {
+            throw new IllegalArgumentException(
+                    "Allocation of " + size + " bytes exceeds the " + MAX_ALLOCATION_SIZE + " byte limit");
+        }
+        long address = DirectBufferUtils.allocate(size);
+        hugeAllocations.put(address, (long) size);
+        usedBytes += size;
+        return address;
+    }
+
+    /**
+     * Adds bytes held by on-heap data structures (lists, sorted sets) to used
+     * memory, so {@code maxmemory} and eviction account for them.
+     *
+     * @param bytes Estimated size in bytes.
+     */
+    public void charge(long bytes) {
+        usedBytes += bytes;
+    }
+
+    /**
+     * Removes bytes previously added with {@link #charge(long)}.
+     *
+     * @param bytes Estimated size in bytes.
+     */
+    public void discharge(long bytes) {
+        usedBytes -= bytes;
     }
 
     /**
@@ -81,16 +163,23 @@ public class MemoryManager {
         int chunkId = pageMap.get(address);
 
         if (chunkId == PageMap.NOT_FOUND) {
-            throw new IllegalArgumentException(
-                    String.format("Unknown memory address (PageMap miss): %d (0x%X), Page: %d",
-                            address, address, address >>> MemoryConstants.PAGE_SHIFT));
+            // Chunks own every page they cover, so an unmapped address can only be huge
+            Long size = hugeAllocations.remove(address);
+            if (size == null) {
+                throw new IllegalArgumentException(
+                        String.format("Unknown memory address (PageMap miss): %d (0x%X), Page: %d",
+                                address, address, address >>> MemoryConstants.PAGE_SHIFT));
+            }
+            DirectBufferUtils.free(address);
+            usedBytes -= size;
+            return;
         }
-        if (chunkId >= chunkCount) {
-            throw new IllegalArgumentException(String.format("Invalid chunkId: %d >= chunkCount: %d for address: %d",
-                    chunkId, chunkCount, address));
+        if (chunkId >= chunksById.length) {
+            throw new IllegalArgumentException(String.format("Invalid chunkId: %d for address: %d",
+                    chunkId, address));
         }
 
-        Chunk targetChunk = allChunks[chunkId];
+        Chunk targetChunk = chunksById[chunkId];
 
         if (targetChunk == null) {
             throw new IllegalArgumentException("Chunk is null for id: " + chunkId);
@@ -108,10 +197,8 @@ public class MemoryManager {
         }
 
         int slotSize = targetChunk.getSlotSize();
-        SlabCache cache = getSlabCache(slotSize);
-        if (cache != null) {
-            cache.notifyFree(targetChunk);
-        }
+        usedBytes -= slotSize;
+        getSlabCache(slotSize).notifyFree(targetChunk);
     }
 
     /**
@@ -147,14 +234,36 @@ public class MemoryManager {
      * @param chunk The new chunk to register.
      */
     public void registerChunk(Chunk chunk) {
-        if (chunkCount >= maxChunks) {
-            throw new RuntimeException("Maximum chunk limit reached: " + maxChunks);
+        int id;
+        if (freeIdCount > 0) {
+            id = freeIds[--freeIdCount];
+        } else {
+            id = nextId++;
+            if (id >= chunksById.length) {
+                chunksById = java.util.Arrays.copyOf(chunksById, chunksById.length * 2);
+                freeIds = java.util.Arrays.copyOf(freeIds, freeIds.length * 2);
+            }
         }
-        int id = chunkCount++;
         chunk.setChunkId(id);
-        allChunks[id] = chunk;
+        chunksById[id] = chunk;
+        chunkCount++;
 
         pageMap.put(chunk.getBaseAddress(), CHUNK_SIZE, id);
+    }
+
+    /**
+     * Unregisters an empty chunk and returns its memory to the OS.
+     * Internal use only (called by SlabCache).
+     *
+     * @param chunk An empty chunk that is in no slab list.
+     */
+    void releaseChunk(Chunk chunk) {
+        int id = chunk.getChunkId();
+        pageMap.remove(chunk.getBaseAddress(), CHUNK_SIZE);
+        chunksById[id] = null;
+        freeIds[freeIdCount++] = id;
+        chunkCount--;
+        chunk.destroy();
     }
 
     /**
@@ -163,13 +272,20 @@ public class MemoryManager {
      */
     public void shutdown() {
         isShutdown = true;
-        for (int i = 0; i < chunkCount; i++) {
-            if (allChunks[i] != null) {
-                allChunks[i].destroy();
-                allChunks[i] = null;
+        for (int i = 0; i < chunksById.length; i++) {
+            if (chunksById[i] != null) {
+                chunksById[i].destroy();
+                chunksById[i] = null;
             }
         }
+        for (long address : hugeAllocations.keySet()) {
+            DirectBufferUtils.free(address);
+        }
+        hugeAllocations.clear();
         chunkCount = 0;
+        nextId = 0;
+        freeIdCount = 0;
+        usedBytes = 0;
         pageMap.clear();
     }
 
@@ -200,21 +316,43 @@ public class MemoryManager {
         return slabs[index];
     }
 
+    /**
+     * @return Number of 16MB chunks currently held.
+     */
     public int getAllocatedChunkCount() {
         return chunkCount;
     }
 
     /**
-     * @return Total memory currently used/allocated in bytes.
+     * @return Number of live allocations larger than the biggest slab.
      */
-    public long getUsedMemory() {
-        return (long) chunkCount * CHUNK_SIZE;
+    public int getHugeAllocationCount() {
+        return hugeAllocations.size();
     }
 
     /**
-     * @return Maximum memory this manager can allocate, in bytes.
+     * @return Bytes currently in use (slab slot sizes, huge allocations and charged bytes).
+     */
+    public long getUsedMemory() {
+        return usedBytes;
+    }
+
+    /**
+     * @return The memory limit ({@code maxmemory}) in bytes.
      */
     public long getMaxMemory() {
-        return (long) maxChunks * CHUNK_SIZE;
+        return maxMemory;
+    }
+
+    /**
+     * @return Bytes reserved from the OS by chunks and huge allocations, including
+     *         free space inside chunks (comparable to Redis's {@code used_memory_rss}).
+     */
+    public long getReservedMemory() {
+        long huge = 0;
+        for (long size : hugeAllocations.values()) {
+            huge += size;
+        }
+        return (long) chunkCount * CHUNK_SIZE + huge;
     }
 }

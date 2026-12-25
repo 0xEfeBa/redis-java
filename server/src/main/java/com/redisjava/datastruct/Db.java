@@ -103,7 +103,13 @@ public class Db {
      */
     public void set(byte[] key, byte[] value, long expireAtMs) {
         RString valueStr = new RString(value, dict.getMemoryManager());
-        dict.put(key, RedisObject.string(valueStr), expireAtMs);
+        try {
+            dict.put(key, RedisObject.string(valueStr), expireAtMs);
+        } catch (RuntimeException e) {
+            // The key could not be stored (e.g. out of memory): do not leak the value
+            valueStr.free(dict.getMemoryManager());
+            throw e;
+        }
     }
 
     /**
@@ -150,6 +156,16 @@ public class Db {
     }
 
     /**
+     * Returns the absolute expiry time of a key.
+     *
+     * @param key Key bytes.
+     * @return 0 if the key has no expiry or does not exist, otherwise ms since epoch.
+     */
+    public long expireAtMs(byte[] key) {
+        return dict.expireAtMs(key, System.currentTimeMillis());
+    }
+
+    /**
      * Removes expiry from a key (persist).
      *
      * @param key Key bytes.
@@ -176,12 +192,19 @@ public class Db {
      * >= 0 remaining time in seconds (can be 0)
      */
     public long ttlSeconds(byte[] key) {
-        long nowMs = System.currentTimeMillis();
-        long ttlMs = dict.ttlMs(key, nowMs);
+        long ttlMs = ttlMs(key);
         if (ttlMs == -2 || ttlMs == -1) {
             return ttlMs;
         }
-        return ttlMs / 1000L;
+        return (ttlMs + 500) / 1000L; // rounded, like Redis
+    }
+
+    /**
+     * Redis PTTL semantics: -2 if the key does not exist, -1 if it has no
+     * expiry, otherwise the remaining milliseconds.
+     */
+    public long ttlMs(byte[] key) {
+        return dict.ttlMs(key, System.currentTimeMillis());
     }
 
     /**
@@ -193,6 +216,18 @@ public class Db {
      */
     public boolean evictOneLru(int samples, long nowMs) {
         return dict.evictOneLru(samples, nowMs);
+    }
+
+    /**
+     * Evicts the least recently used of a sample of keys.
+     *
+     * @param samples      Number of keys to sample.
+     * @param nowMs        Current time in ms.
+     * @param volatileOnly true to consider only keys with a TTL.
+     * @return The evicted key, or null if none was eligible.
+     */
+    public byte[] evictOneLru(int samples, long nowMs, boolean volatileOnly) {
+        return dict.evictOneLru(samples, nowMs, volatileOnly);
     }
 
     /**
@@ -219,6 +254,20 @@ public class Db {
     /**
      * @return Number of keys in the database.
      */
+    /** @return Copies of all keys that have not expired. */
+    public java.util.List<byte[]> keys() {
+        return dict.liveKeys(System.currentTimeMillis());
+    }
+
+    /**
+     * Renames a key, keeping its value and expiry.
+     *
+     * @return false if the source key does not exist.
+     */
+    public boolean rename(byte[] src, byte[] dst) {
+        return dict.rename(src, dst);
+    }
+
     public int size() {
         return dict.size();
     }
@@ -226,6 +275,21 @@ public class Db {
     /**
      * @return Total off-heap memory used in bytes.
      */
+    /**
+     * Turns AOF loading mode on or off: while loading, keys do not expire and
+     * eviction is suspended, so replayed commands behave as they did originally.
+     *
+     * @param loading true while the AOF is being replayed.
+     */
+    public void setLoading(boolean loading) {
+        dict.setLoading(loading);
+    }
+
+    /** @return true while the AOF is being replayed. */
+    public boolean isLoading() {
+        return dict.isLoading();
+    }
+
     public long getUsedMemory() {
         return dict.getMemoryManager().getUsedMemory();
     }
