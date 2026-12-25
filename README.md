@@ -131,9 +131,12 @@ Add the starter and Redis runs **inside your application**: no separate server,
 no Docker. Spring Data Redis (`RedisTemplate`, `StringRedisTemplate`,
 `@Cacheable`, ...) is pointed at it automatically. Works with Spring Boot 3.x and 4.x.
 
-1. Install the library into your local Maven repository (it is not on Maven Central yet):
+1. Clone this repository and install the library into your local Maven repository
+   (it is not on Maven Central yet):
 
 ```bash
+git clone https://github.com/0xEfeBa/redis-java.git
+cd redis-java
 ./mvnw install -DskipTests
 ```
 
